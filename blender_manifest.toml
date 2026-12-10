@@ -1,0 +1,23 @@
+schema_version = "1.0.0"
+
+id = "xneko_tools"
+version = "0.10.0"
+name = "XNeko Tools"
+tagline = "A toolbox of Blender utility tools you can freely modify"
+maintainer = "XNeko, Shao qin"
+type = "add-on"
+
+blender_version_min = "4.2.0"
+
+license = [
+    "SPDX:GPL-3.0-or-later",
+]
+
+tags = ["3D View", "System"]
+
+[build]
+paths_exclude_pattern = [
+    "__pycache__/",
+]
+
+

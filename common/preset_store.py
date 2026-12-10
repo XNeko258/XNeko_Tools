@@ -10,7 +10,7 @@ addon folder.
 import os
 import bpy
 
-from . import prefs_io
+from . import atomic_io
 
 
 __xneko_framework__ = True
@@ -102,30 +102,111 @@ def preset_exists(name):
 # ============================================================
 # Load / save / delete
 # ============================================================
+def _require_sane_name(name):
+    """Enforce storage-layer sanitisation (P1-16).
+
+    Every read/write/delete entry point goes through this, so a caller
+    that bypasses the UI (script, import helper, future operator) cannot
+    smuggle path separators, Windows-reserved basenames, control
+    characters or the "__" sentinel prefix into the file system. Returns
+    the sanitised name, or raises ValueError when it sanitises to
+    nothing.
+    """
+    clean = sanitize_name(name)
+    if not clean:
+        raise ValueError(f"Invalid preset name: {name!r}")
+    return clean
+
+
 def load_preset(name):
-    path = _find_preset_path(name)
+    path = _find_preset_path(_require_sane_name(name))
     if path is None:
         raise FileNotFoundError(name)
-    return prefs_io.load_from_file(path)
+    return _load_json(path)
+
+
+def _load_json(path):
+    # utf-8-sig strips a leading UTF-8 BOM that some editors/text
+    # re-exports prepend; a BOM under plain utf-8 would make json.load
+    # fail on the first token (P1-12).
+    import json
+    with open(path, "r", encoding="utf-8-sig") as f:
+        data = json.load(f)
+    # A top-level list/string must not survive: callers call data.get()
+    # on the result, which would raise AttributeError on anything but a
+    # dict. Fail here with a clear message (P1-12).
+    if not isinstance(data, dict):
+        raise ValueError("XNeko preferences file must contain a dict")
+    return data
 
 
 def save_preset(name, data):
+    name = _require_sane_name(name)
     data = dict(data)
     data["name"] = name
     # Always writes into the user directory.
-    prefs_io.save_to_file(get_preset_path(name), data)
+    _save_json(get_preset_path(name), data)
+
+
+def _save_json(path, data):
+    """Write data as JSON atomically. Returns True on success.
+
+    Raises only when the destination itself is unwritable; a failure
+    is propagated so callers that surface it to the user (presets,
+    project prefs) can report it, instead of a half-written file
+    being mistaken for a successful save.
+
+    Uses a unique temp file (see atomic_io) so concurrent Blender
+    instances never truncate the same inode (P0-3), and keeps the
+    unique tmp as a recoverable backup on a failed replace instead of
+    deleting it (P1-15). The raised error is the replace exception; the
+    backup lives next to the destination.
+    """
+    folder = os.path.dirname(path)
+    if folder:
+        os.makedirs(folder, exist_ok=True)
+    ok, error, _tmp = atomic_io.atomic_write_json(path, data)
+    if not ok:
+        # Preserve the "propagate failure" contract: the caller decides
+        # how to surface it. The unique tmp is retained by atomic_io as
+        # a backup; re-raise the original error (P0-3 / P1-15).
+        if error is None:
+            error = RuntimeError(
+                f"atomic write of '{path}' failed without an exception"
+            )
+        raise error
+    return True
+
+
+def _all_preset_paths(name):
+    """Return every existing path for `name` (user dir + legacy dirs).
+
+    P1-16: a preset written by an earlier version can exist as a legacy
+    copy in the addon folder while the user dir holds the current copy.
+    Deleting only the first hit would leave the legacy copy behind and
+    the preset would "come back" on the next listing. The storage layer
+    deletes every hit so a deleted name stays deleted.
+    """
+    paths = []
+    for folder in _all_preset_dirs():
+        candidate = os.path.join(folder, name + ".json")
+        if os.path.isfile(candidate):
+            paths.append(candidate)
+    return paths
 
 
 def delete_preset(name):
-    # Delete from wherever it actually lives (user or legacy).
-    path = _find_preset_path(name)
-    if path is None:
+    # Delete from every location it actually lives (user + legacy).
+    name = _require_sane_name(name)
+    paths = _all_preset_paths(name)
+    if not paths:
         return
-    try:
-        os.remove(path)
-    except OSError as e:
-        print(f"[XNeko] failed to delete preset '{name}': {e}")
-        raise
+    for path in paths:
+        try:
+            os.remove(path)
+        except OSError as e:
+            print(f"[XNeko] failed to delete preset '{name}': {e}")
+            raise
 
 
 # ============================================================
@@ -133,6 +214,7 @@ def delete_preset(name):
 # ============================================================
 _WINDOWS_RESERVED = {
     "CON", "PRN", "AUX", "NUL",
+    "COM0", "LPT0",
     *(f"COM{i}" for i in range(1, 10)),
     *(f"LPT{i}" for i in range(1, 10)),
 }
@@ -141,16 +223,25 @@ _WINDOWS_RESERVED = {
 def sanitize_name(name):
     """Normalise a user-supplied preset name.
 
-    - strips path separators and shell-hostile characters
+    - strips path separators, shell-hostile characters and control
+      characters (ord(c) < 32)
     - strips leading/trailing whitespace and trailing dots
     - prefixes Windows reserved basenames with "_"
-    - truncates overly long names
+    - truncates overly long names (re-stripping trailing dots/spaces
+      the truncation may expose)
     - returns "" for inputs that sanitise to nothing
     """
     if not name:
         return ""
     bad = set('\\/:*?"<>|')
-    cleaned = "".join(c for c in name if c not in bad).strip()
+    # Control characters (NUL, tab, newline, ...) are not shell
+    # separators but are equally hostile in a file name: they render
+    # invisible in the UI, can be confused with a different preset, and
+    # trip Windows APIs. Strip every ord(c) < 32 alongside the shell set
+    # (P2-9).
+    cleaned = "".join(
+        c for c in name if c not in bad and ord(c) >= 32
+    ).strip()
     cleaned = cleaned.rstrip(". ")
     if not cleaned:
         return ""
@@ -161,5 +252,8 @@ def sanitize_name(name):
     if cleaned.startswith("__"):
         cleaned = "_" + cleaned.lstrip("_")
     if len(cleaned) > 120:
-        cleaned = cleaned[:120].rstrip()
+        # A truncation can leave a trailing dot or space at the cut
+        # point (e.g. "abc . " -> "abc "); re-strip so the stored name
+        # stays clean (P2-9).
+        cleaned = cleaned[:120].rstrip(". ")
     return cleaned

@@ -23,6 +23,7 @@ actually occurs.
 import os
 import sys
 import datetime
+from collections import deque
 
 import bpy
 
@@ -57,22 +58,46 @@ _critical_dedup = set()
 #
 # Bounded so a pathological discovery pass (hundreds of broken
 # tool modules) cannot grow the queue without limit. Oldest entries
-# are dropped first.
-_pending_reports = []
+# are dropped first. A deque with maxlen drops from the head in O(1)
+# and caps the size in the same statement (P2-15).
 _MAX_PENDING = 50
+_pending_reports = deque(maxlen=_MAX_PENDING)
 
 
 # ------------------------------------------------------------
 # Directory helpers
 # ------------------------------------------------------------
 def _log_root():
-    """Shared log root, defined in core.get_log_dir()."""
-    from .. import core
-    return core.get_log_dir()
+    """Shared log root, defined in core.get_log_dir().
+
+    Runs on the crash path (addon register/unregister teardown), where
+    raising here would mask the original error. Never raises: on any
+    failure it degrades to a console print and a CONFIG-based fallback
+    directory, so the caller can still try to write the report (P0-2).
+    """
+    try:
+        from .. import core
+        return core.get_log_dir()
+    except Exception as exc:
+        print(
+            f"[XNeko] error_reports: cannot resolve log root "
+            f"({type(exc).__name__}: {exc}); using CONFIG fallback"
+        )
+        try:
+            return bpy.utils.user_resource("CONFIG", "xneko_tools/logs")
+        except Exception:
+            return os.path.join(
+                os.path.expanduser("~"), "xneko_tools_logs"
+            )
 
 
 def _ensure_dir(subdir):
-    path = os.path.join(_log_root(), subdir)
+    try:
+        path = os.path.join(_log_root(), subdir)
+    except Exception:
+        path = os.path.join(
+            os.path.expanduser("~"), "xneko_tools_logs", subdir
+        )
     try:
         os.makedirs(path, exist_ok=True)
     except OSError:
@@ -148,16 +173,36 @@ def clear_critical_reports():
     return removed
 
 
+def prune_all():
+    """Trim both log directories to MAX_FILES unconditionally.
+
+    _prune only runs when a file is written, so a directory that has
+    never received a report was never constrained -- the "both
+    directories retain only MAX_FILES" guarantee in the module docstring
+    was false for empty dirs. Called once at addon registration so the
+    cap holds even for directories that have only accumulated older
+    files from a previous install (P2-27).
+    """
+    for dir_fn, prefix in (
+        (user_reports_dir, REPORT_PREFIX),
+        (critical_reports_dir, CRITICAL_PREFIX),
+    ):
+        try:
+            _prune(dir_fn(), prefix)
+        except Exception:
+            pass
+
+
 # ------------------------------------------------------------
 # User preference
 # ------------------------------------------------------------
 # bpy.context.preferences.addons is keyed on the addon's top-level
-# package name ("XNeko_Tools"). __package__ inside this submodule is
-# "XNeko_Tools.common", which would fail the lookup. Strip the
-# subpackage suffix once at import time.
-_ADDON_PACKAGE = __package__.rsplit(".", 1)[0]
-
-
+# package name. That package is resolved once in preferences._state
+# (PACKAGE) and shared across every addons.get() lookup, so there is
+# a single source of truth instead of one rsplit algorithm per module
+# (P1-7). The lookup itself -- "is the addon keyed, and does its
+# XNekoPreferences instance exist" -- is preferences._state's
+# get_prefs_or_none(), reused here rather than re-implemented.
 def is_user_reporting_enabled():
     """Return the user's reporting preference.
 
@@ -168,10 +213,8 @@ def is_user_reporting_enabled():
              registered). Callers must queue rather than decide.
     """
     try:
-        addon = bpy.context.preferences.addons.get(_ADDON_PACKAGE)
-        if addon is None:
-            return None
-        prefs = addon.preferences
+        from ..preferences import _state as _st  # local: avoids a cycle
+        prefs = _st.get_prefs_or_none()
         if prefs is None:
             return None
         return bool(getattr(prefs, "enable_error_report", False))
@@ -190,8 +233,14 @@ def _plugin_version():
         return "unknown"
 
 
-def _write_report(folder, prefix, label, exc, extra, forced):
-    """Write one report file. Returns the path, or None on failure."""
+def _write_report(folder, prefix, label, exc, extra, forced,
+                  prune=True):
+    """Write one report file. Returns the path, or None on failure.
+
+    prune=False defers the directory scan: callers that write a batch
+    (flush_pending) pass prune=False on each write and prune once after
+    the loop, instead of paying a full-directory scan per file (P2-14).
+    """
     import traceback
 
     now = datetime.datetime.now()
@@ -280,7 +329,8 @@ def _write_report(folder, prefix, label, exc, extra, forced):
         print(f"[XNeko] failed to write report: {write_err}")
         return None
 
-    _prune(folder, prefix)
+    if prune:
+        _prune(folder, prefix)
     return path
 
 
@@ -296,9 +346,8 @@ def report_tool_error(label, exc=None, extra=None):
     """
     state = is_user_reporting_enabled()
     if state is None:
-        # Preferences not ready. Queue and let register() flush.
-        if len(_pending_reports) >= _MAX_PENDING:
-            _pending_reports.pop(0)
+        # Preferences not ready. Queue and let register() flush. The
+        # deque's maxlen drops the oldest entry for us (P2-15).
         _pending_reports.append((label, exc, extra))
         return None
     if not state:
@@ -313,12 +362,24 @@ def flush_pending():
     """Write any tool reports queued during addon registration.
 
     Called from the addon's register() after XNekoPreferences has
-    been registered, so the user toggle is finally readable. If the
-    toggle is off, the queue is simply dropped.
+    been registered, so the user toggle is finally readable.
+
+      * state is True  -- write the whole batch, then prune once.
+      * state is False -- the toggle is off: drop the queue.
+      * state is None  -- preferences are STILL unavailable (a failed
+        install_preferences with no toggle). That is not the same as
+        the user turning reporting off, so the queue is kept rather
+        than discarded, and the caller is told (P1-18).
     """
     if not _pending_reports:
         return
     state = is_user_reporting_enabled()
+    if state is None:
+        print(
+            f"[XNeko] keeping {len(_pending_reports)} pending tool "
+            f"report(s): preferences are not available yet"
+        )
+        return
     if not state:
         n = len(_pending_reports)
         if n:
@@ -332,10 +393,12 @@ def flush_pending():
         try:
             _write_report(
                 user_reports_dir(), REPORT_PREFIX,
-                label, exc, extra, forced=False,
+                label, exc, extra, forced=False, prune=False,
             )
         except Exception:
             pass
+    # Batch written; prune once so N files cost one scan, not N (P2-14).
+    _prune(user_reports_dir(), REPORT_PREFIX)
     _pending_reports.clear()
 
 
@@ -348,13 +411,17 @@ def report_critical_error(label, exc=None, extra=None):
     key = (label, type(exc).__name__ if exc is not None else None)
     if key in _critical_dedup:
         return None
-    _critical_dedup.add(key)
 
     path = _write_report(
         critical_reports_dir(), CRITICAL_PREFIX, label, exc, extra,
         forced=True,
     )
+    # Dedup is only meaningful once a report actually landed: adding the
+    # key before the write meant a failed write suppressed every later
+    # attempt with the same (label, exception) for the whole session
+    # (P1-17). Add only after the write succeeded.
     if path:
+        _critical_dedup.add(key)
         print(f"[XNeko] critical error report: {path}")
     return path
 
