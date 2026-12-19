@@ -1,16 +1,16 @@
 """XNeko Tools — dynamic prop building, pref namespace, toggles and handlers."""
 import sys
+import importlib
 import hashlib
+import json
+import os
 
 import bpy
 from bpy.props import StringProperty, BoolProperty
 
 from .. import core
-from ..common import prefs_io
-from ..common import project_store
 from ..common import error_reports as _reports
 from . import _state as _st
-from . import _session
 
 __xneko_framework__ = True
 
@@ -47,12 +47,30 @@ def _reset_pref_prefixes():
     _st._pref_prefix_map.clear()
 
 
+def _module_path(full_id):
+    """Filesystem path of a tool module, without importing it.
+
+    The registry keys are full module ids (``XNeko_Tools.tools.<group>
+    .<tool>``). The add-on root is derived from ``core.__file__``
+    (``<root>/core/__init__.py``), so the source path is the dotted id
+    with dots turned into separators. Used only by the static
+    preference_props parse; a module that cannot be located that way
+    simply falls back to the import path.
+    """
+    try:
+        core_dir = os.path.dirname(core.__file__)
+        root = os.path.dirname(core_dir)
+        rel = full_id.split(".", 1)[1] if "." in full_id else full_id
+        return os.path.join(root, rel.replace(".", os.sep) + ".py")
+    except Exception:
+        return None
+
+
 # Blender's RNA identifier limit is 63 characters. The generated class
-# name is "XNekoToolPrefs_{attr}_g{gen}", so attr must leave headroom
-# for the fixed prefix ("XNekoToolPrefs_" = 15 chars) plus the "_g" and
-# a multi-digit generation counter. 40 keeps attr under the limit even
-# with a 20-digit generation, and the class-name length is re-checked
-# in _build_tool_pg_classes as a second line of defense (P2-22).
+# name is "XNekoToolPrefs_<attr>", so attr must leave headroom for the
+# fixed prefix ("XNekoToolPrefs_" = 15 chars). 40 keeps the full class
+# name well under the limit, and the class-name length is re-checked in
+# _build_tool_pg_classes as a second line of defense.
 _PREF_ATTR_MAX_LEN = 40
 
 
@@ -88,24 +106,106 @@ def _make_pref_attr(full_id):
     return name
 
 
-def _build_tool_pg_classes():
-    """Create one PropertyGroup class per tool.
+def _build_tool_pg_classes(enabled_ids=None):
+    """Create one PropertyGroup class per enabled tool.
+
+    Only tools that are (or will be) enabled get a PG: a disabled tool
+    is not imported and gets no PG, so its module never executes. The
+    module is imported here (when not already loaded) purely to read
+    its preference_props; class registration stays with load_tool().
+
+    ``enabled_ids`` is the set of full ids to build for. When None, the
+    caller (install_preferences) expects the preference store's toggle
+    rows to decide -- during the startup build the store may be absent
+    (prefs class not registered yet), so the fallback is the tools'
+    declared defaults.
 
     Each class holds only that tool's preference_props, so no single
     RNA type accumulates annotations across tools. Returns a list of
-    (pg_cls, attr_name, tool_record) tuples. Class names carry a
-    build-generation suffix so successive rebuilds do not clash while
-    the previous generation is still registered.
+    (pg_cls, attr_name, tool_record) tuples. Class names derive from the
+    tool_id alone and are identical across rebuilds; install_preferences
+    unregisters the current classes before a rebuild, so a same-name
+    class never clashes, and stored preference values keep resolving
+    because the attribute path does not change.
     """
-    _st._build_generation += 1
-    gen = _st._build_generation
-
     _reset_pref_prefixes()
     result = []
 
+    if enabled_ids is None:
+        # Every registered tool gets a PG. Its props come from the static
+        # AST parse, so a disabled tool's module is still never imported;
+        # and because the PG exists before the user flips a toggle, a tool
+        # can be enabled, disabled and re-enabled without rebuilding this
+        # class -- which is what used to destroy every other tool's stored
+        # values mid-session.
+        enabled_ids = set(core._TOOL_REGISTRY)
+
     for full_id, tool in core._TOOL_REGISTRY.items():
+        if full_id not in enabled_ids:
+            tool["_pref_pg_cls"] = None
+            tool["_pref_pg_attr"] = None
+            continue
+
         actual_tool_id = tool.get("tool_id", full_id)
+
+        # Preference props come from three sources, in order:
+        #   1. the module, when it is already loaded (live values win);
+        #   2. the static AST parse (F10/G5) -- no import, so a disabled
+        #      tool's module never executes;
+        #   3. a real import -- only for enabled tools whose declarations
+        #      are not statically rebuildable.
+        # The module is deliberately not stored on the record: load_tool()
+        # owns "adopt the module and fill classes / scene_props / hooks /
+        # ctx", and it only does so while tool["module"] is None.
+        module = tool.get("module")
         props = tool.get("preference_props") or {}
+        if module is not None:
+            props = dict(getattr(module, "preference_props", {}))
+        elif props:
+            pass
+        else:
+            try:
+                from ..core.discovery import static_preference_props
+                props = static_preference_props(_module_path(full_id))
+            except Exception:
+                props = None
+            if props:
+                tool["preference_props"] = props
+            else:
+                # Static parse failed. An enabled tool may still import
+                # (the documented one-import behaviour); a disabled tool
+                # is skipped -- no PG, and its module stays out of
+                # sys.modules (F10 close chain).
+                if full_id not in enabled_ids:
+                    tool["_pref_pg_cls"] = None
+                    tool["_pref_pg_attr"] = None
+                    continue
+                try:
+                    module = importlib.import_module(full_id)
+                except Exception as e:
+                    tool["_pref_pg_cls"] = None
+                    tool["_pref_pg_attr"] = None
+                    core._state.registration_issues.append({
+                        "type": "import_failed",
+                        "tool_id": actual_tool_id,
+                        "paths": [full_id],
+                        "error": str(e),
+                    })
+                    core._set_issue_severity(core._state.registration_issues[-1])
+                    _reports.report_tool_error(
+                        "tool import failed while building preferences",
+                        exc=e,
+                        extra={
+                            "tool_id": actual_tool_id,
+                            "module": full_id,
+                            "effect": (
+                                "no preference PG built; the tool may not load"
+                            ),
+                        },
+                    )
+                    continue
+                props = dict(getattr(module, "preference_props", {}))
+                tool["preference_props"] = props
 
         tool_annotations = {}
         for name, prop in props.items():
@@ -119,23 +219,20 @@ def _build_tool_pg_classes():
                         f"bpy.props property (e.g. BoolProperty())"
                     ),
                 })
-                print(
-                    f"[XNeko] dropped preference_props['{name}'] of "
-                    f"{actual_tool_id}: not a bpy.props property"
-                )
-                mod = tool.get("module")
-                mod_file = getattr(mod, "__file__", None) if mod else None
+                core._set_issue_severity(core._state.registration_issues[-1])
                 _reports.report_tool_error(
                     "invalid preference prop dropped",
                     extra={
                         "tool_id": actual_tool_id,
                         "name": name,
                         "value_type": type(prop).__name__,
-                        "file": mod_file,
+                        "file": getattr(module, "__file__", None),
                         "field": "preference_props",
                         "line": core.find_assignment_line(
-                            mod_file, "preference_props"
+                            getattr(module, "__file__", None),
+                            "preference_props",
                         ),
+                        "effect": "the prop is not injected",
                     },
                 )
                 continue
@@ -147,20 +244,19 @@ def _build_tool_pg_classes():
             continue
 
         attr_name = _make_pref_attr(full_id)
-        cls_name = f"XNekoToolPrefs_{attr_name}_g{gen}"
+        cls_name = f"XNekoToolPrefs_{attr_name}"
         # Re-check the full class name against Blender's 63-char RNA
-        # limit. _make_pref_attr keeps attr short enough for realistic
-        # generation counters, but a runaway generation or a
+        # limit. _make_pref_attr keeps attr short enough, but a
         # pathological tool_id could still overflow. Falling back to a
         # hash name here keeps a single long id from dragging every
         # tool's preferences through the include_tool_props=False
-        # fallback (P2-22).
+        # fallback.
         if len(cls_name) > 63:
             digest = hashlib.md5(
                 full_id.encode("utf-8", "surrogatepass")
             ).hexdigest()[:10]
             attr_name = f"t_{digest}"
-            cls_name = f"XNekoToolPrefs_{attr_name}_g{gen}"
+            cls_name = f"XNekoToolPrefs_{attr_name}"
         pg_cls = type(
             cls_name,
             (bpy.types.PropertyGroup,),
@@ -182,13 +278,80 @@ def _full_id_map():
     }
 
 
+def _snapshot_prefs_state(p):
+    """Capture the preference instance's mutable state.
+
+    A rebuild discards the live prefs instance (hot reload and a toggle
+    reinstall both do it), so everything the UI shows must be captured
+    first and written back onto the fresh instance.
+
+    Returns (enabled_map, expanded_map, ui_scalars). enabled_map is
+    full_id -> enabled flag; expanded_map is full_id -> expanded flag;
+    ui_scalars holds the non-collection scalar properties (panel
+    category, section toggles, preset selection, ...).
+    """
+    enabled_map = {}
+    expanded_map = {}
+    try:
+        for it in p.tool_toggles:
+            enabled_map[it.full_id] = bool(it.enabled)
+            expanded_map[it.full_id] = bool(it.expanded)
+    except Exception:
+        pass
+
+    ui_scalars = {}
+    _SKIP = {
+        "name", "rna_type",
+        "tool_toggles", "registration_issues", "plugin_version",
+    }
+    try:
+        for prop in p.bl_rna.properties:
+            ident = prop.identifier
+            if ident.startswith("rna_") or ident in _SKIP:
+                continue
+            if prop.type not in {'BOOLEAN', 'INT', 'FLOAT',
+                                 'STRING', 'ENUM'}:
+                continue
+            try:
+                ui_scalars[ident] = getattr(p, ident)
+            except Exception:
+                pass
+    except Exception:
+        pass
+    return enabled_map, expanded_map, ui_scalars
+
+
+def _restore_prefs_state(p, enabled_map, expanded_map):
+    """Write a snapshot back onto a fresh preferences instance.
+
+    The counterpart of _snapshot_prefs_state(). Toggle values are
+    written suppressed so no per-row load/unload fires; loading is
+    driven separately by the caller.
+    """
+    core.push_toggle_suppress()
+    try:
+        for it in p.tool_toggles:
+            if it.full_id in expanded_map:
+                try:
+                    it.expanded = expanded_map[it.full_id]
+                except Exception:
+                    pass
+            want = enabled_map.get(it.full_id)
+            if want is not None and it.enabled != want:
+                try:
+                    it.enabled = want
+                except Exception:
+                    pass
+    finally:
+        core.pop_toggle_suppress()
+
+
 def _set_tool_enabled(full_id, enabled):
     """Route to core.set_tool_enabled (tri-state: None/False/True).
 
     The wrapper exists so toggle callers have one import point for the
-    semantic and never mix the short tool_id into the full_id parameter
-    (P1-1). It does no extra compatibility checking -- core owns that
-    (P2-20).
+    semantic and never mix the short tool_id into the full_id parameter.
+    It does no extra compatibility checking -- core owns that.
     """
     return core.set_tool_enabled(full_id, enabled)
 
@@ -236,7 +399,7 @@ class _ToolPrefNamespace:
         # PropertyGroup. Any private attribute ("_pg", "_declared_names",
         # or anything future internals add) is stored on the wrapper via
         # object.__setattr__ so it never falls through to RNA setattr on
-        # the group, which raises on unknown attributes (P2-21).
+        # the group, which raises on unknown attributes.
         if name.startswith("_"):
             object.__setattr__(self, name, value)
         else:
@@ -244,9 +407,14 @@ class _ToolPrefNamespace:
 
     def prop(self, layout, name, **kwargs):
         if not hasattr(self._pg, name):
-            print(
-                f"[XNeko] pref '{name}' not injected. "
-                f"Restart Blender if you just added preference_props."
+            _reports.report_tool_error(
+                "pref prop not injected",
+                extra={
+                    "prop": name,
+                    "effect": (
+                        "restart Blender after adding preference_props"
+                    ),
+                },
             )
             return None
         return layout.prop(self._pg, name, **kwargs)
@@ -278,7 +446,7 @@ class _ToolPrefNamespace:
 # Per-tool toggle
 # ==================================================
 class XNekoToolToggle(bpy.types.PropertyGroup):
-    tool_id: StringProperty()
+    full_id: StringProperty()
     display_name: StringProperty()
     enabled: BoolProperty(
         default=True,
@@ -288,111 +456,52 @@ class XNekoToolToggle(bpy.types.PropertyGroup):
 
 
 # ==================================================
-# Toggle / handler callbacks
+# Handler callbacks
 # ==================================================
-# Suppresses _on_use_project_prefs_toggle while hot_reload_tools
-# restores the UI snapshot. Without this, restoring a saved
-# use_project_prefs=True would immediately re-import the .blend's
-# stored prefs, only for tool_snapshot to overwrite them one step
-# later. The checkbox state is restored; the actual apply is left
-# to the next .blend load or an explicit user toggle.
-
-
-def _on_use_project_prefs_toggle(self, context):
-    """Apply the loaded .blend's stored prefs when the user opts in.
-
-    Note: unchecking 'Use Project Preferences' does NOT roll back the
-    current state. It only means the next .blend load will skip the
-    project-prefs branch and fall back to the session state.
-    """
-    if _st._suppress_project_prefs_apply > 0:
-        return
-    if not self.use_project_prefs:
-        return
-    data, present = project_store.get_project_data()
-    if not present:
-        return
-    prefs_io.import_prefs(self, core, data)
-    _redraw_view3d(context)
-    _session._write_session()
-
-
 @bpy.app.handlers.persistent
 def _on_load_post(dummy):
-    """Restore preferences when a .blend is loaded.
+    """Re-establish the persisted tool state after a .blend is loaded.
 
-    Order of precedence:
-      1. If Use Project Preferences is enabled AND the loaded file
-         carries project prefs, apply those.
-      2. Otherwise fall back to the last session state (the state at
-         the time Blender was last closed).
-
-    The session fallback is important: without it, loading a .blend
-    that carries no prefs would leave the tool states exactly as the
-    previously loaded file left them, rather than as the user last
-    configured them.
+    The add-on preferences are the single source of truth for which
+    tools are enabled, and they persist natively in the user
+    preferences, independently of the .blend being opened. Opening a
+    file therefore changes no state: this handler only restores the
+    invariant that every enabled tool is actually running and that its
+    preference group exists, which a load can otherwise miss (a file
+    opened from a second window, or a tool enabled while no preference
+    panel had been drawn yet).
     """
     try:
         addon = bpy.context.preferences.addons.get(_st.PACKAGE)
-        if not addon:
+        if not addon or addon.preferences is None:
             return
         p = addon.preferences
 
-        # The .blend has just been swapped, so any cached project data
-        # derived from the previous file is stale. Invalidate before read.
-        project_store._invalidate_project_data_cache()
+        # The load_post handler can fire during add-on enable, before
+        # init_tool_toggles() has synchronized the toggle rows with the
+        # registry. At that point the rows still carry the RNA defaults
+        # (all enabled), and acting on them would enable every tool.
+        if not _st._prefs_initialized:
+            return
 
-        if p.use_project_prefs:
-            data, present = project_store.get_project_data()
-            if present:
-                applied, skipped = prefs_io.import_prefs(p, core, data)
-                print(f"[XNeko] Loaded project prefs: applied "
-                      f"{len(applied)}, skipped {len(skipped)}")
-                for short, reason in skipped:
-                    print(f"[XNeko]   skipped {short}: {reason}")
-                _redraw_view3d()
-                return
-
-        # No project prefs (or the option is off): restore session.
-        # apply_session_diff also guarantees every session-enabled tool is
-        # loaded, since this load_post path has no later load pass (P2-31).
-        _session.apply_session_diff()
+        # import_prefs only drives a load when the toggle differs from
+        # the snapshot value, so the "toggle on but module not loaded"
+        # case needs this explicit pass. Incompatible tools stay closed:
+        # set_tool_enabled refuses them.
+        for it in p.tool_toggles:
+            if not it.enabled:
+                continue
+            try:
+                core.set_tool_enabled(it.full_id, True)
+            except Exception:
+                pass
         _redraw_view3d()
     except Exception as exc:
-        print(f"[XNeko] load_post handler failed: {exc}")
-
-
-@bpy.app.handlers.persistent
-def _on_save_pre(dummy):
-    """Persist preferences when a .blend is saved.
-
-    Always refreshes the session file (so the state is retained even
-    if the user never saves preferences explicitly). Additionally,
-    writes the prefs into the .blend when Save Preferences to .blend
-    is enabled.
-    """
-    try:
-        addon = bpy.context.preferences.addons.get(_st.PACKAGE)
-        if not addon:
-            return
-        p = addon.preferences
-
-        if _st._session_dirty_rev and not _session._flush_session_now():
-            print(
-                "[XNeko] save_pre: session state was not written; "
-                "the .blend save continues"
-            )
-
-        if p.save_to_project:
-            project_data = prefs_io.export_prefs(p, core, name="__project__")
-            written = project_store.set_project_data(project_data)
-            if not written:
-                print(
-                    "[XNeko] save_pre: project preferences were not "
-                    "written to any scene"
-                )
-    except Exception as exc:
-        print(f"[XNeko] save_pre handler failed: {exc}")
+        _reports.report_tool_error(
+            "load_post handler failed",
+            exc=exc,
+            extra={"effect": "tool state not re-checked after a file load"},
+        )
 
 
 # ==================================================
@@ -412,7 +521,6 @@ def _get_prefs_obj():
 
 def _invalidate_prefs_cache():
     _st._cached_prefs_obj = None
-    project_store._invalidate_project_data_cache()
 
 
 def _make_tool_namespace(tool):
@@ -445,6 +553,13 @@ def get_tool_prefs(tool_id):
 def _on_toggle(item, context=None):
     if _st._toggle_in_progress:
         return
+    if not _st._prefs_initialized:
+        # The userpref restore at enable assigns stored toggle values
+        # before init_tool_toggles() has run; acting on those writes
+        # would load tools and rebuild the prefs class mid-restore,
+        # aborting the collection restore. The startup load pass drives
+        # the real load after init_tool_toggles().
+        return
     if core.is_toggle_suppressed():
         # Fired during init_tool_toggles() or a batch import, which
         # only reset toggle values. Actual load/unload is driven
@@ -452,30 +567,42 @@ def _on_toggle(item, context=None):
         return
     _st._toggle_in_progress = True
     try:
-        tool = core._TOOL_REGISTRY.get(item.tool_id)
+        tool = core._TOOL_REGISTRY.get(item.full_id)
         if tool is None:
             return
         if item.enabled and not tool.get("compatible", True):
+            _reports.report_tool_error(
+                "tool cannot be enabled",
+                extra={
+                    "tool_id": item.full_id,
+                    "reason": tool["incompatible_reason"],
+                    "effect": "the toggle was rejected",
+                },
+            )
+            # The row is disabled in the UI, so this branch is only
+            # reachable through a script or preset writing the property
+            # directly; reset the checkbox so it cannot stay "on" for a
+            # tool that is not running. _toggle_in_progress is already
+            # True, so this write cannot recurse into _on_toggle.
             item.enabled = False
-            print(f"[XNeko] {item.tool_id} cannot be enabled: "
-                  f"{tool['incompatible_reason']}")
-            # The re-entrant call triggered by the line above was
-            # suppressed by the guard, so persist the rejection here.
-            _session._write_session()
             return
-        result = _set_tool_enabled(item.tool_id, item.enabled)
+        result = _set_tool_enabled(item.full_id, item.enabled)
         if result is False and item.enabled:
             # Load failed (the id is known but the tool could not
             # register): flip the checkbox back so the UI never shows
             # "enabled" for a tool that is not running. None (unknown
             # id) is not a load failure -- a stale toggle row for a
             # tool that disappeared from the registry is left alone
-            # rather than producing a fake failure report (P0-13).
+            # rather than producing a fake failure report.
             item.enabled = False
-            print(f"[XNeko] {item.tool_id} failed to load; "
-                  f"toggle reverted")
+            _reports.report_tool_error(
+                "tool failed to load, toggle reverted",
+                extra={
+                    "tool_id": item.full_id,
+                    "effect": "the checkbox shows the real state",
+                },
+            )
         _redraw_view3d(context)
-        _session._write_session()
     finally:
         _st._toggle_in_progress = False
 
@@ -505,31 +632,32 @@ def _drop_tool_submodules():
 def init_tool_toggles():
     """Synchronize the toggle list with the registry, in place.
 
-    The previous version cleared the collection and re-added every
-    entry. Each clear()+add() pair fires a collection notification and
-    re-populates every row's RNA, which storms the UI when toggles are
-    rebuilt (hot reload, register). Sync in place instead: add rows for
-    tools that are missing, drop rows for tools that left the registry,
-    and only write values that actually changed (P2-12). This keeps the
-    existing collection pointers alive and leaves unrelated rows alone.
+    Sync in place rather than clearing and rebuilding: every clear()+ add()
+    pair fires a collection notification and repopulates each row's RNA,
+    which storms the UI when the list is rebuilt on register or hot
+    reload. Instead, add rows for tools that are missing, drop rows for
+    tools that left the registry, and only write values that actually
+    changed. Existing collection pointers stay alive and unrelated rows
+    are left alone.
 
-    Both session write and per-toggle load are suppressed during this
-    pass: the values here are provisional, and the actual load/unload
-    is driven by load_enabled_tools() right after.
+    The rows restored from the user preferences already hold the state
+    the user last chose, so an existing row keeps its value and only a
+    newly created row is seeded from the tool's declared default. The
+    per-toggle load callback is suppressed during this pass: the actual
+    load/unload is driven by load_enabled_tools() right after.
     """
     p = _st.get_prefs_or_none()
     if p is None:
         return
-    _session._push_suppress_session()
     core.push_toggle_suppress()
     try:
-        existing = {it.tool_id: it for it in p.tool_toggles}
+        existing = {it.full_id: it for it in p.tool_toggles}
 
         # Drop rows whose tool left the registry.
         for tool_id in [tid for tid in existing if tid not in core._TOOL_REGISTRY]:
             idx = next(
                 (i for i, it in enumerate(p.tool_toggles)
-                 if it.tool_id == tool_id),
+                 if it.full_id == tool_id),
                 None,
             )
             if idx is not None:
@@ -539,32 +667,36 @@ def init_tool_toggles():
         # Add missing rows and update changed values.
         for tool_id, tool in core._TOOL_REGISTRY.items():
             item = existing.get(tool_id)
-            if item is None:
+            # Whether this row is created now, before it exists. After
+            # the add() there is no way to tell a fresh row from a
+            # restored one: a fresh XNekoToolToggle carries the RNA
+            # default (enabled=True), so reading item.enabled for a new
+            # row would report "on" for every default-off tool.
+            is_new_row = item is None
+            if is_new_row:
                 item = p.tool_toggles.add()
-                item.tool_id = tool_id
+                item.full_id = tool_id
                 existing[tool_id] = item
             if item.display_name != tool["display_name"]:
                 item.display_name = tool["display_name"]
 
-            # T17: per-status default.
-            #  - incompatible: never on (the row is disabled in the UI).
-            #  - untested: keep the previous toggle state when the row
-            #    already exists (the user's last decision survives a hot
-            #    reload / re-init); a fresh row falls back to the tool's
-            #    declared default.
-            #  - compatible: the tool's declared default.
+            #  - incompatible: never on (the row is disabled in the UI),
+            #    whatever the stored value says.
+            #  - existing row: the value restored from the user
+            #    preferences is the user's last decision and wins.
+            #  - new row: seed from the tool's declared default, unless
+            #    (the side-file that used to override this is gone)
             if not tool.get("compatible", True):
                 want_enabled = False
-            elif tool.get("compat_status") == "untested" \
-                    and item is not None:
-                want_enabled = item.enabled
+            elif not is_new_row:
+                continue
             else:
                 want_enabled = tool.get("enabled_by_default", True)
             if item.enabled != want_enabled:
                 item.enabled = want_enabled
     finally:
         core.pop_toggle_suppress()
-        _session._pop_suppress_session()
+    _st._prefs_initialized = True
     _st._invalidate_groups_cache()
 
 
@@ -574,61 +706,70 @@ def load_enabled_tools():
     Returns the tool ids that were enabled but did not load, after
     rolling their checkbox back to off.
 
-    The return value used to be dropped silently: set_tool_enabled
-    reports False on a failed load (the tool is rolled back, and P0-8
-    also rolls back a partial class registration), and the checkbox kept
-    saying "on" for a tool that registered nothing -- with no line
-    anywhere saying so (P0-9). The checkbox is now rolled back here so
-    the UI matches reality; the caller additionally records the ids in
-    registration_issues and forces a critical report.
+    set_tool_enabled reports False on a failed load (the tool is rolled
+    back, including a partial class registration), and the checkbox is
+    rolled back here so the UI matches reality. The caller additionally
+    records the returned ids in registration_issues and forces a
+    critical report.
     """
     prefs = bpy.context.preferences.addons.get(_st.PACKAGE)
     if not prefs:
         return []
     failed = []
     toggles = prefs.preferences.tool_toggles
+    # One ownership scan for the whole startup / reload load pass; it is
+    # dropped again when the loop ends so a later decision is fresh.
+    core.begin_idname_batch()
+    try:
+        failed = _load_enabled_tool_rows(toggles, failed)
+    finally:
+        core.end_idname_batch()
+    if failed:
+        _rollback_failed_rows(toggles, failed)
+    return failed
+
+
+def _load_enabled_tool_rows(toggles, failed):
     for item in toggles:
         if not item.enabled:
             continue
-        tool_id = item.tool_id
-        result = core.set_tool_enabled(tool_id, True)
+        full_id = item.full_id
+        result = core.set_tool_enabled(full_id, True)
         if result is not False:
             # True = loaded. None = the id is not in the registry (a
             # stale toggle row); that is not a load failure and must
             # not produce a fake report pointing at a tool that does
-            # not exist (P0-13).
+            # not exist.
             continue
-        failed.append(tool_id)
-        print(
-            f"[XNeko] '{tool_id}' is enabled but did not load; "
-            f"the toggle is rolled back to off"
-        )
+        failed.append(full_id)
         _reports.report_tool_error(
             "enabled tool failed to load at startup",
             extra={
-                "tool_id": tool_id,
+                "tool_id": full_id,
                 "effect": (
                     "toggle rolled back to off; the tool registered "
                     "nothing, see logs for the failure"
                 ),
             },
         )
-    if failed:
-        # Flip the checkbox back so the UI does not claim a tool is
-        # running when it registered nothing. Suppressions keep the RNA
-        # write from firing the toggle update callback (which would try
-        # to load/unload again) or scheduling a session write mid-init.
-        failed_ids = set(failed)
-        core.push_toggle_suppress()
-        _session._push_suppress_session()
-        try:
-            for item in toggles:
-                if item.tool_id in failed_ids:
-                    item.enabled = False
-        finally:
-            core.pop_toggle_suppress()
-            _session._pop_suppress_session()
     return failed
+
+
+def _rollback_failed_rows(toggles, failed):
+    """Flip the checkbox back for every tool that did not load.
+
+    Kept out of the load loop so the batch scope there stays one
+    begin/end pair: the RNA write is suppressed so it cannot fire the
+    toggle update callback and start a second load.
+    """
+    failed_ids = set(failed)
+    core.push_toggle_suppress()
+    try:
+        for item in toggles:
+            if item.full_id in failed_ids:
+                item.enabled = False
+    finally:
+        core.pop_toggle_suppress()
 
 
 def clear_tool_toggles():

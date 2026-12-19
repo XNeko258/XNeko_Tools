@@ -9,11 +9,9 @@ from bpy.props import (
 from bpy_extras.io_utils import ImportHelper
 
 from .. import core
-from ..common import prefs_io, preset_store
-from ..common import project_store
+from ..common import prefs_io, preset_store, schema
 from ..common import error_reports as _reports
 from . import _state as _st
-from . import _session
 from . import _props
 
 __xneko_framework__ = True
@@ -58,7 +56,11 @@ def _get_preset_list():
         try:
             _st._preset_cache = preset_store.list_presets()
         except Exception as e:
-            print(f"[XNeko] list_presets failed: {e}")
+            _reports.report_tool_error(
+                "list_presets failed",
+                exc=e,
+                extra={"effect": "the preset list shows empty"},
+            )
             _st._preset_cache = []
     return _st._preset_cache
 
@@ -96,7 +98,7 @@ class XNEKO_OT_shift_tab_page(bpy.types.Operator):
         new_page = p.tab_page + self.delta
         if new_page < 0:
             new_page = 0
-        # P2-24: clamp the upper bound to the real page count. A stale
+        # Clamp the upper bound to the real page count. A stale
         # tab_page (groups removed, narrower window, hot reload) would
         # otherwise page past the last page into an empty slice.
         from . import _draw          # late import: _draw imports _operators
@@ -119,9 +121,9 @@ class XNEKO_ApplyPresetEntry(bpy.types.PropertyGroup):
     compatible: BoolProperty(default=True)
     currently_enabled: BoolProperty(default=False)
     target_enabled: BoolProperty(default=True)
-    # T17: the preset's tool is "untested" on this Blender (running
-    # above the tested max). The Apply dialog shows a yellow warning
-    # next to the row; the entry is still selectable.
+    # The preset's tool is "untested" on this Blender (running above
+    # the tested max). The Apply dialog shows a yellow warning next to
+    # the row; the entry is still selectable.
     untested: BoolProperty(default=False)
 
 
@@ -144,11 +146,10 @@ def _preset_items(self, context):
 def _apply_preset_select_all_update(self, context):
     """Flip every compatible Apply-dialog row from the select_all toggle.
 
-    P2-32: the old Apply dialog drew two "All"/"None" buttons that ran
-    xneko.apply_preset_select_all, a sub-operator. An operator invoked
-    from inside a dialog's draw closes the parent dialog, discarding the
-    user's selections. This callback instead lives on the operator's own
-    select_all BoolProperty, so checking/unchecking the box flips every
+    The callback lives on the operator's own select_all BoolProperty
+    rather than on a button that invokes a sub-operator: running an
+    operator from inside a dialog's draw closes the parent dialog and
+    discards the user's selections. A property callback flips every
     compatible row in place without leaving the dialog.
     """
     if not hasattr(self, "entries"):
@@ -156,6 +157,112 @@ def _apply_preset_select_all_update(self, context):
     for row in self.entries:
         if row.compatible:
             row.selected = bool(self.select_all)
+
+
+# ==================================================
+# Apply result report
+# ==================================================
+# The post-apply dialog shows up to this many skip lines; the rest are
+# folded into a single summary line and the full list stays available
+# through the Copy button.
+_APPLY_REPORT_MAX_LINES = 10
+
+
+def _format_apply_report(applied, skipped):
+    """Build the text of the post-apply dialog.
+
+    ``skipped`` carries both the user's own deselections and every
+    entry/field the preset could not apply. Deselected entries are a
+    choice, not a result, so they are counted but never listed as a
+    failure. Returns an empty string when nothing was refused.
+    """
+    refused = [
+        (short, reason) for short, reason in skipped
+        if reason != "Deselected"
+    ]
+    deselected = len(skipped) - len(refused)
+    lines = [f"Applied {len(applied)} tool(s)."]
+    if deselected:
+        lines.append(f"Deselected by you: {deselected}.")
+    if not refused:
+        return "\n".join(lines)
+    lines.append("")
+    lines.append(f"Not applied ({len(refused)}):")
+    for short, reason in refused[:_APPLY_REPORT_MAX_LINES]:
+        lines.append(f"  - {short}: {reason}")
+    extra = len(refused) - _APPLY_REPORT_MAX_LINES
+    if extra > 0:
+        lines.append(f"  - ... and {extra} more (see Copy Details)")
+    return "\n".join(lines)
+
+
+def _show_apply_report(applied, skipped):
+    """Open the post-apply dialog when anything was refused.
+
+    Returns True when a dialog was requested. A fully applied preset
+    opens nothing; the caller keeps its info-line report only.
+    """
+    refused = [
+        (short, reason) for short, reason in skipped
+        if reason != "Deselected"
+    ]
+    if not refused:
+        return False
+    try:
+        bpy.ops.xneko.apply_report(
+            'INVOKE_DEFAULT',
+            report_text=_format_apply_report(applied, skipped),
+        )
+    except Exception as e:
+        _reports.report_tool_error(
+            "apply report dialog failed",
+            exc=e,
+            extra={"effect": "the skip list was not shown"},
+        )
+    return True
+
+
+class XNEKO_OT_apply_report(bpy.types.Operator):
+    bl_idname = "xneko.apply_report"
+    bl_label = "Preset Applied"
+    bl_options = {'INTERNAL'}
+
+    report_text: StringProperty()
+
+    # Last text this dialog was invoked with; kept so an automated
+    # probe can assert that the dialog appeared (or stayed away)
+    # without a real window.
+    last_report_text = ""
+
+    def invoke(self, context, event):
+        return context.window_manager.invoke_props_dialog(self, width=480)
+
+    def draw(self, context):
+        col = self.layout.column(align=True)
+        col.scale_y = 0.9
+        for line in self.report_text.splitlines():
+            col.label(text=line)
+        if "Not applied" in self.report_text:
+            col.separator()
+            col.operator("xneko.apply_report_copy",
+                         text="Copy Details", icon='COPYDOWN')
+
+    def execute(self, context):
+        type(self).last_report_text = self.report_text
+        return {'FINISHED'}
+
+
+class XNEKO_OT_apply_report_copy(bpy.types.Operator):
+    bl_idname = "xneko.apply_report_copy"
+    bl_label = "Copy Apply Report"
+    bl_options = {'INTERNAL'}
+
+    report_text: StringProperty()
+
+    def execute(self, context):
+        context.window_manager.clipboard = self.report_text
+        self.report({'INFO'}, "Report copied to clipboard")
+        return {'FINISHED'}
 
 
 # ==================================================
@@ -190,8 +297,8 @@ class XNEKO_OT_export_prefs(bpy.types.Operator):
         layout.prop(self, "preset_name")
         name = preset_store.sanitize_name(self.preset_name)
         if name:
-            # P2-9: preset_exists() stats the disk. The dialog redraws
-            # on every event, so cache the answer per entered name and
+            # preset_exists() stats the disk. The dialog redraws on
+            # every event, so cache the answer per entered name and
             # only re-stat when the name actually changes.
             if getattr(self, "_exists_name", None) != name:
                 self._exists_name = name
@@ -210,17 +317,29 @@ class XNEKO_OT_export_prefs(bpy.types.Operator):
         if preset_store.preset_exists(name) and not self.overwrite:
             self.report({'ERROR'}, "Preset exists; enable Overwrite")
             return {'CANCELLED'}
-        # P2-23: never index addons[] directly -- the add-on can be
-        # missing while an operator instance is still on the stack.
+        # Never index addons[] directly -- the add-on can be missing
+        # while an operator instance is still on the stack.
         addon = context.preferences.addons.get(_st.PACKAGE)
         if addon is None or addon.preferences is None:
             self.report({'ERROR'}, "XNeko Tools preferences unavailable")
             return {'CANCELLED'}
         prefs_obj = addon.preferences
-        data = prefs_io.export_prefs(prefs_obj, core, name=name)
+        data = prefs_io.export_prefs(prefs_obj, core)
         try:
             preset_store.save_preset(name, data)
         except Exception as e:
+            # A failed preset write is never retried and the export
+            # dialog has closed, so the failure is named in the critical
+            # channel (always on) before the operator reports it.
+            _reports.report_critical_error(
+                "preset write failed",
+                exc=e,
+                extra={
+                    "preset": name,
+                    "path": preset_store.get_preset_path(name),
+                    "effect": "the preset was not saved",
+                },
+            )
             self.report({'ERROR'}, f"Preset '{name}' was not written: {e}")
             return {'CANCELLED'}
         _st._invalidate_preset_cache()
@@ -247,6 +366,8 @@ class XNEKO_OT_import_prefs(bpy.types.Operator, ImportHelper):
             self.report({'ERROR'}, "Not an XNeko preferences file")
             return {'CANCELLED'}
 
+        # Any file carrying the XNeko format tag is stored as-is; an old
+        # format version inside it is kept and ignored by the reader.
         base = os.path.basename(self.filepath)
         target = base[:-5] if base.endswith(".json") else base
         target = preset_store.sanitize_name(target) or "Imported"
@@ -315,6 +436,37 @@ class XNEKO_OT_confirm_overwrite(bpy.types.Operator):
         wm["xneko_pending_import_data"] = ""
 
 
+def _resolve_prefs(context):
+    """Return (prefs, reason) for the add-on preferences instance.
+
+    Blender keys `preferences.addons` by the name the add-on was enabled
+    under, while the dynamic prefs class is keyed by _st.PACKAGE. A copy
+    imported under a different name (an extension install next to a
+    scripts/addons copy) misses a direct .get(); fall back to a suffix
+    match so the operator still finds the live instance, and return the
+    actual key list when it cannot.
+    """
+    prefs_root = getattr(context, "preferences", None)
+    addons = getattr(prefs_root, "addons", None)
+    if addons is None:
+        # Some invocations (popups, timers, dialogs) hand over a context
+        # without `preferences`; bpy.context still has it.
+        addons = getattr(getattr(bpy.context, "preferences", None),
+                         "addons", None)
+    if addons is None:
+        return None, "preferences.addons unreachable"
+    entry = addons.get(_st.PACKAGE)
+    if entry is not None and entry.preferences is not None:
+        return entry.preferences, ""
+    for key in list(addons.keys()):
+        if key == _st.PACKAGE or key.endswith("." + _st.PACKAGE) \
+                or key.endswith(_st.PACKAGE):
+            found = addons.get(key)
+            if found is not None and found.preferences is not None:
+                return found.preferences, ""
+    return None, f"package={_st.PACKAGE!r} keys={list(addons.keys())[:8]}"
+
+
 class XNEKO_OT_apply_preset(bpy.types.Operator):
     bl_idname = "xneko.apply_preset"
     bl_label = "Apply Preset"
@@ -326,8 +478,8 @@ class XNEKO_OT_apply_preset(bpy.types.Operator):
 
     _preview_data = None
 
-    # P2-32: "Select all / none" in the Apply dialog is a Bool property
-    # on this operator, not a separate operator. A sub-operator invoked
+    # "Select all / none" in the Apply dialog is a Bool property on
+    # this operator, not a separate operator. A sub-operator invoked
     # from inside a dialog's draw closes the parent dialog and discards
     # whatever the user had ticked. The property's update callback flips
     # every compatible row in one pass instead.
@@ -354,9 +506,11 @@ class XNEKO_OT_apply_preset(bpy.types.Operator):
         self._preview_data = data
         if not self._build_entries(context, data):
             self._preview_data = None
+            detail = getattr(self, "_build_error", "")
             self.report(
                 {'ERROR'},
-                "XNeko Tools preferences unavailable",
+                "XNeko Tools preferences unavailable"
+                + (f" [{detail}]" if detail else ""),
             )
             return {'CANCELLED'}
         _st._ACTIVE_APPLY_OP = self
@@ -372,19 +526,33 @@ class XNEKO_OT_apply_preset(bpy.types.Operator):
     def _build_entries(self, context, data):
         self.entries.clear()
 
-        # P2-23: .get() instead of a direct key lookup -- the add-on
-        # entry can be absent (unregister mid-flight, failed install).
-        addon = context.preferences.addons.get(_st.PACKAGE)
-        if addon is None or addon.preferences is None:
+        # .get() instead of a direct key lookup -- the add-on entry can
+        # be absent (unregister mid-flight, failed install).
+        prefs_obj, why = _resolve_prefs(context)
+        if prefs_obj is None:
+            self._build_error = why
             return False
-        prefs_obj = addon.preferences
-        current = {it.tool_id: it.enabled for it in prefs_obj.tool_toggles}
+        current = {it.full_id: it.enabled for it in prefs_obj.tool_toggles}
         short_to_full = _props._full_id_map()
 
+        # Two payload shapes (see prefs_io._classify): the current one
+        # lists enabled tools under "tools" and disabled ones in a flat
+        # "disabled" array; the older one nests every tool under "tools"
+        # with an "enabled" flag. Fold both into one id -> target map so
+        # the dialog rows match what the importer will do.
+        targets = {}
         for short_id, saved in (data.get("tools") or {}).items():
+            if not isinstance(saved, dict):
+                continue
+            targets[short_id] = bool(saved.get("enabled", True))
+        for short_id in (data.get("disabled") or []):
+            if isinstance(short_id, str):
+                targets[short_id] = False
+
+        for short_id, target in targets.items():
             row = self.entries.add()
             row.short_id = short_id
-            row.target_enabled = bool(saved.get("__enabled__", True))
+            row.target_enabled = target
 
             full_id = short_to_full.get(short_id)
             tool = core._TOOL_REGISTRY.get(full_id) if full_id else None
@@ -408,9 +576,14 @@ class XNEKO_OT_apply_preset(bpy.types.Operator):
             else:
                 row.compatible = True
                 row.selected = True
-                # T17: untested tools are still selectable in the Apply
+                # Untested tools are still selectable in the Apply
                 # dialog; the flag only drives the yellow per-row warning.
                 row.untested = bool(tool.get("compat_status") == "untested")
+
+        # The caller treats a falsy result as "preferences unavailable" and
+        # cancels the dialog, so the success path has to say so explicitly:
+        # falling off the end returned None and made every Apply click fail.
+        return True
 
     def draw(self, context):
         layout = self.layout
@@ -423,13 +596,14 @@ class XNEKO_OT_apply_preset(bpy.types.Operator):
         meta.label(text=f"Preset: {data.get('name', '?')}", icon='PRESET')
         row = meta.row()
         row.label(text=f"Plugin: {data.get('plugin_version', '?')}")
-        row.label(text=f"Blender: {data.get('blender_version', '?')}")
+        row.label(text="Blender: "
+                        f"{prefs_io.format_blender_version(data.get('blender_version'))}")
 
         layout.separator()
 
         header = layout.row(align=True)
         header.label(text="Select modules to apply:")
-        # P2-32: toggle all rows through the operator's own select_all
+        # Toggle all rows through the operator's own select_all
         # BoolProperty instead of a sub-operator. Running an operator
         # from a dialog draw closes the parent dialog; a property update
         # callback flips the rows in place.
@@ -457,7 +631,7 @@ class XNEKO_OT_apply_preset(bpy.types.Operator):
                 tag = "\u2192 disable"
             r.label(text=f"{row.display_name}   {tag}")
 
-            # T17: untested preset entry -- yellow warning next to the row.
+            # Untested preset entry -- yellow warning next to the row.
             if row.untested:
                 note = box.row()
                 note.alert = True
@@ -472,54 +646,85 @@ class XNEKO_OT_apply_preset(bpy.types.Operator):
         data = self._preview_data
         self._preview_data = None
         _st._ACTIVE_APPLY_OP = None
-        self.select_all = False
 
         if data is None:
-            return {'CANCELLED'}
+            # Blender does not guarantee that execute() receives the same
+            # operator instance that ran invoke(): the Python attribute
+            # holding the payload is lost when it does not, and a silent
+            # CANCELLED looks exactly like a broken button. Reload the
+            # preset by name instead, and say so when that fails too.
+            try:
+                data = preset_store.load_preset(self.preset_name)
+            except Exception as exc:
+                self.select_all = False
+                self.report({'ERROR'}, f"Cannot load preset: {exc}")
+                return {'CANCELLED'}
+            if not isinstance(data, dict) or data.get("format") != prefs_io.FORMAT_TAG:
+                self.select_all = False
+                self.report({'ERROR'}, "Not an XNeko preferences file")
+                return {'CANCELLED'}
+            # The dialog's rows describe which entries are ticked; without
+            # them every entry would be reported as Deselected.
+            if not len(self.entries) and not self._build_entries(context, data):
+                self.select_all = False
+                self.report({'ERROR'}, "XNeko Tools preferences unavailable")
+                return {'CANCELLED'}
 
-        # P2-23: .get() instead of a direct key lookup -- the add-on
-        # entry can be absent if the add-on was disabled while the
-        # Apply dialog was open.
-        addon = context.preferences.addons.get(_st.PACKAGE)
-        if addon is None or addon.preferences is None:
-            self.report({'ERROR'}, "XNeko Tools preferences unavailable")
+        # .get() instead of a direct key lookup -- the add-on entry can
+        # be absent if the add-on was disabled while the Apply dialog
+        # was open.
+        prefs_obj, why = _resolve_prefs(context)
+        if prefs_obj is None:
+            self.report(
+                {'ERROR'},
+                f"XNeko Tools preferences unavailable ({why})",
+            )
             return {'CANCELLED'}
-        prefs_obj = addon.preferences
 
         # The tick boxes are authoritative: only checked, compatible
         # entries are handed to the importer. Filtering here and again
         # inside import_prefs() would let the two disagree; import_prefs()
-        # owns the "Deselected" bookkeeping because it is also the entry
-        # point used by project prefs and session restore, which apply
-        # every entry unconditionally.
+        # owns the "Deselected" bookkeeping because a script caller can
+        # use it without a dialog, where every entry is applied.
         selected_short = {
             row.short_id
             for row in self.entries
             if row.compatible and row.selected
         }
 
-        applied_list, skipped_list = prefs_io.import_prefs(
-            prefs_obj, core, data, only_tools=selected_short,
+        # Reset only after the checked rows have been read: assigning the
+        # property fires _apply_preset_select_all_update, which clears
+        # `selected` on every row, so resetting first applies nothing.
+        self.select_all = False
+
+        applied_list, skipped_list, field_skips, unreadable = (
+            prefs_io.import_prefs(
+                prefs_obj, core, data, only_tools=selected_short,
+            )
         )
 
         _props._redraw_view3d(context)
-        _session._write_session()
 
         # Report what actually happened, not what was iterated over.
         # The skipped list mixes two different outcomes, so counting it
         # as one number would tell the user "4 skipped" whether they
         # unticked four entries themselves or four entries refused to
         # load. Unticked entries are a choice and stay silent; anything
-        # the importer refused is a result and is named.
-        refused = [reason for _short, reason in skipped_list
-                   if reason != "Deselected"]
+        # the importer refused is a result and is named. A dialog opens
+        # only when something was refused; a fully applied preset stays
+        # quiet apart from the info line.
+        refused = [
+            (short, reason) for short, reason in skipped_list
+            if reason != "Deselected"
+        ]
         if refused:
             self.report(
                 {'INFO'},
                 f"Applied {len(applied_list)}, "
                 f"skipped {len(skipped_list)} "
-                f"({', '.join(sorted(set(refused)))})",
+                f"({', '.join(sorted({r for _s, r in refused}))})",
             )
+            _show_apply_report(applied_list, skipped_list)
         else:
             self.report(
                 {'INFO'},
@@ -568,8 +773,8 @@ class XNEKO_OT_delete_preset(bpy.types.Operator):
             return {'CANCELLED'}
         try:
             # delete_preset enforces storage-layer sanitisation and may
-            # raise ValueError for a name that sanitises to nothing
-            # (P1-16); surface both failure kinds as an ERROR report.
+            # raise ValueError for a name that sanitises to nothing;
+            # surface both failure kinds as an ERROR report.
             preset_store.delete_preset(self.preset_name)
         except Exception as e:
             self.report({'ERROR'}, f"Cannot delete preset: {e}")
@@ -589,53 +794,6 @@ class XNEKO_OT_refresh_presets(bpy.types.Operator):
         return {'FINISHED'}
 
 
-class XNEKO_OT_apply_project_prefs(bpy.types.Operator):
-    bl_idname = "xneko.apply_project_prefs"
-    bl_label = "Apply Project Preferences"
-    bl_options = {'INTERNAL'}
-
-    def execute(self, context):
-        # P2-23: .get() instead of a direct key lookup.
-        addon = context.preferences.addons.get(_st.PACKAGE)
-        if addon is None or addon.preferences is None:
-            self.report({'ERROR'}, "XNeko Tools preferences unavailable")
-            return {'CANCELLED'}
-        prefs_obj = addon.preferences
-        data, present = project_store.get_project_data()
-        if not present:
-            self.report({'WARNING'}, "Project has no saved preferences")
-            return {'CANCELLED'}
-        applied, skipped = prefs_io.import_prefs(prefs_obj, core, data)
-        _props._redraw_view3d(context)
-        _session._write_session()
-        self.report(
-            {'INFO'},
-            f"Project prefs: applied {len(applied)}, skipped {len(skipped)}",
-        )
-        return {'FINISHED'}
-
-
-class XNEKO_OT_clear_project_prefs(bpy.types.Operator):
-    bl_idname = "xneko.clear_project_prefs"
-    bl_label = "Clear Project Preferences"
-    bl_options = {'INTERNAL'}
-
-    def invoke(self, context, event):
-        return context.window_manager.invoke_confirm(self, event)
-
-    def execute(self, context):
-        removed = project_store.clear_project_data()
-        if not removed:
-            self.report({'INFO'}, "This project carries no preferences")
-            return {'FINISHED'}
-        self.report(
-            {'INFO'},
-            f"Project preferences cleared in {removed} "
-            f"{'scene' if removed == 1 else 'scenes'}",
-        )
-        return {'FINISHED'}
-
-
 class XNEKO_OT_rescan_tools(bpy.types.Operator):
     bl_idname = "xneko.rescan_tools"
     bl_label = "Hot Reload Tools"
@@ -648,7 +806,25 @@ class XNEKO_OT_rescan_tools(bpy.types.Operator):
 
     def execute(self, context):
         from . import _lifecycle          # Late import to avoid a cycle with _lifecycle
-        ok, msg = _lifecycle.hot_reload_tools()
+
+        # Without a window there is no event loop, so a deferred timer
+        # would never run; do the whole reload synchronously.
+        try:
+            has_window = context.window is not None
+        except Exception:
+            has_window = False
+        if not has_window:
+            ok, msg = _lifecycle.hot_reload_tools()
+            if ok:
+                self.report({'INFO'}, msg)
+                return {'FINISHED'}
+            self.report({'ERROR'}, msg)
+            return {'CANCELLED'}
+
+        # The quick half runs synchronously so the UI is free for the
+        # event loop within one click; the heavy half is deferred into
+        # a one-shot timer (begin_hot_reload owns the re-entry guard).
+        ok, msg = _lifecycle.begin_hot_reload()
         if ok:
             self.report({'INFO'}, msg)
             return {'FINISHED'}
@@ -735,10 +911,10 @@ _PREFERENCE_OPERATOR_CLASSES = (
     XNEKO_OT_confirm_overwrite,
     XNEKO_OT_apply_preset,
     XNEKO_OT_apply_preset_select_all,
+    XNEKO_OT_apply_report,
+    XNEKO_OT_apply_report_copy,
     XNEKO_OT_delete_preset,
     XNEKO_OT_refresh_presets,
-    XNEKO_OT_apply_project_prefs,
-    XNEKO_OT_clear_project_prefs,
     XNEKO_OT_rescan_tools,
     XNEKO_OT_open_user_reports_folder,
     XNEKO_OT_open_critical_reports_folder,

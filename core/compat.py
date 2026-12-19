@@ -1,5 +1,5 @@
 # core/compat.py
-# Version and capability compatibility checks (T10).
+# Version and capability compatibility checks.
 #
 # This module decides "can this tool run on this Blender" from a pure
 # environment description. It does NOT import bpy at module level: the
@@ -24,7 +24,8 @@ MIN_BLENDER = (4, 2, 0)
 # Officially supported release lines, expressed as (major, minor).
 # Compared by major.minor ONLY, so every patch of 4.2 / 4.5 / 5.2 is
 # official -- 4.2.23, 4.5.17 and 5.2.5 are all "official", not "minor".
-# Comparing full triples here was the bug: no real install is ever x.y.0.
+# A full-triple comparison would misclassify every real install, since
+# no installed version is ever x.y.0.
 OFFICIAL_MINORS = (
     (4, 2),
     (4, 5),
@@ -49,10 +50,10 @@ KNOWN_BAD_UPPER = None
 
 
 # ============================================================
-# Compatibility status values (the T10 contract)
+# Compatibility status values
 # ============================================================
-# Status is stored on ToolRecord.status; the names join the five
-# T09 states as the vocabulary downstream tasks rely on.
+# Status is stored on ToolRecord.status; the names join the state
+# machine values as the vocabulary downstream code relies on.
 STATUS_COMPATIBLE = "compatible"
 STATUS_INCOMPATIBLE = "incompatible"
 STATUS_UNTESTED = "untested"
@@ -63,7 +64,7 @@ SUPPORT_FUTURE = "future"
 SUPPORT_UNSUPPORTED = "unsupported"
 
 # ============================================================
-# Capability keys: a CLOSED set (T10 red line).
+# Capability keys: a CLOSED set
 # ============================================================
 # Each key names one Blender API whose availability a tool can declare
 # via `required_capabilities`. The set is closed on purpose: an unknown
@@ -73,16 +74,16 @@ SUPPORT_UNSUPPORTED = "unsupported"
 CAPABILITY_KEYS = frozenset({
     # bpy_extras.anim_utils.action_ensure_channelbag_for_slot (5.0+)
     "slotted_actions",
-    # GPv3 is the default grease pencil (5.0+); on 4.5 the v3 API lived
-    # under grease_pencils_v3 with a different name, so a tool that needs
-    # the 5.x-style attribute access must require this key.
+    # GPv3 is the default grease pencil on 5.0+. Below that the v3 API
+    # sits under grease_pencils_v3 with different names, so a tool that
+    # needs 5.x-style attribute access must require this key.
     "grease_pencil_v3",
-    # Scene.compositing_node_group (5.0+); 4.5 used scene.node_tree.
+    # Scene.compositing_node_group (5.0+); 4.5 exposes scene.node_tree.
     "compositor_node_group",
-    # NODES modifier RNA input properties (5.2+); earlier used
-    # modifier["Socket_N"] id-property access.
+    # NODES modifier inputs as RNA properties (5.2+). Below that they are
+    # reached through modifier["Socket_N"] id-properties.
     "gn_modifier_rna_inputs",
-    # SequenceEditor.strips (4.5+); the legacy name was .sequences.
+    # SequenceEditor.strips (4.5+); 4.2 exposes .sequences instead.
     "vse_strips",
 })
 
@@ -234,8 +235,8 @@ class CompatibilityResult:
 
         Distinct from is_compatible: an untested tool (above the tested
         maximum) is not fully compatible but must still be loadable --
-        the UI warns about it instead of blocking it (T17). Only a
-        genuinely incompatible result refuses loading.
+        the UI warns about it instead of blocking it. Only a genuinely
+        incompatible result refuses loading.
         """
         return self.status != STATUS_INCOMPATIBLE
 
@@ -259,13 +260,14 @@ def check_compatibility(env, tool):
     required_capabilities). Output: CompatibilityResult. Pure — no bpy
     context, no preferences, no side effects.
 
-    The six branches, in order:
-      1. below floor      -> incompatible
-      2. known-bad upper  -> incompatible
-      3. contract mismatch-> incompatible
-      4. missing capability-> incompatible
-      5. above tested max -> untested
-      6. otherwise        -> compatible
+    The seven branches, in order:
+      1. below floor        -> incompatible
+      2. known-bad upper    -> incompatible
+      3. contract mismatch  -> incompatible
+      4. tool version bounds-> incompatible
+      5. missing capability -> incompatible
+      6. above tested max   -> untested
+      7. otherwise          -> compatible
     """
     version = env.blender_version
     level = support_level(version)
@@ -298,7 +300,42 @@ def check_compatibility(env, tool):
             support_level=level,
         )
 
-    # 4. Missing capability.
+    # 4. Tool-declared version bounds. The tool's own floor/ceiling
+    #    takes precedence over the framework-wide floor: a tool that
+    #    declares blender_version_min refuses to load on older Blenders
+    #    even when the framework still runs there. The upper bound is
+    #    inclusive -- version_max == running version is allowed.
+    #    Discovery stores the normalized bounds as list; a malformed
+    #    declaration is recorded as None (both kept here).
+    version_min = tool.get("version_min")
+    if version_min is not None:
+        try:
+            version_min = tuple(version_min)
+            if version < version_min:
+                return CompatibilityResult(
+                    STATUS_INCOMPATIBLE,
+                    f"tool requires Blender {_fmt(version_min)} or newer; "
+                    f"current {env.version_string()} is too old",
+                    support_level=level,
+                )
+        except TypeError:
+            pass
+
+    version_max = tool.get("version_max")
+    if version_max is not None:
+        try:
+            version_max = tuple(version_max)
+            if version > version_max:
+                return CompatibilityResult(
+                    STATUS_INCOMPATIBLE,
+                    f"tool supports Blender up to {_fmt(version_max)}; "
+                    f"current {env.version_string()} is too new",
+                    support_level=level,
+                )
+        except TypeError:
+            pass
+
+    # 5. Missing capability.
     for cap in tool.get("required_capabilities") or ():
         if cap not in CAPABILITY_KEYS:
             return CompatibilityResult(
@@ -314,7 +351,7 @@ def check_compatibility(env, tool):
                 support_level=level,
             )
 
-    # 5. Above the highest official line.
+    # 6. Above the highest official line.
     if version[:2] > TESTED_MAX[:2]:
         return CompatibilityResult(
             STATUS_UNTESTED,
@@ -323,7 +360,7 @@ def check_compatibility(env, tool):
             support_level=SUPPORT_FUTURE,
         )
 
-    # 6. All pass.
+    # 7. All pass.
     return CompatibilityResult(
         STATUS_COMPATIBLE,
         "",
@@ -334,8 +371,8 @@ def check_compatibility(env, tool):
 # Contract version for tool modules (declared via `contract_version`).
 # The default is 1 for this framework revision; a tool that declares a
 # different number is refused so a mismatched tool authoring convention
-# fails loudly instead of silently misbehaving. T17 decides the UI and
-# preset handling; here it is only the judgement.
+# fails loudly instead of silently misbehaving. The UI and preset
+# handling decide what the status means; here it is only the judgement.
 CONTRACT_VERSION = 1
 
 

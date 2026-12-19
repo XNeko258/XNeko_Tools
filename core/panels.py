@@ -1,31 +1,32 @@
 # core/panels.py
-# Group panels, tool-panel mounting and the N-panel category refresh (T11).
+# Group panels, tool-panel mounting and the N-panel category refresh.
 #
 # This module owns every piece of panel logic: the dynamic group panel
 # classes (creation / registration / unregistration), the attach pass
-# that re-parents tool panels onto their group and syncs bl_category,
-# and the category-refresh pass with its per-panel rollback. The
-# registration-issue drawing helpers live in core/diagnostics.py (T13)
+# that mounts tool panels onto their group, and the category-refresh
+# pass. The registration-issue drawing helpers live in core/diagnostics.py
 # and are imported here; nothing is defined in two places.
 #
+# Mount semantics: a delegated tool may declare tool_panel_mode (a
+# module-level literal "mount" or "keep"); "keep" leaves every panel
+# attribute as the author wrote it. Otherwise an author-declared
+# bl_category / bl_parent_id / DEFAULT_CLOSED is kept as written; each
+# of the three is only assigned when the class does not declare it.
 # Group visibility is derived from the tool registry: a group panel is
 # visible as soon as at least one tool in that group has status LOADED.
-# There is deliberately no side counter (the old _GROUP_LOADED_COUNT was
-# removed in T11): a tool that failed to load (status FAILED/UNLOADED)
-# simply does not count, so one failed sibling never hides the group.
+# There is deliberately no side counter: a tool that failed to load
+# (status FAILED/UNLOADED) simply does not count, so one failed sibling
+# never hides the group.
 #
-# The category-refresh implementation moved here from preferences/_panel.py
-# (T11). Dependency direction stays core <- preferences: this module reads
-# the configured panel_category out of the preference store at refresh
-# time, and the preferences facade re-exports refresh_panel_category /
-# _reset_panel_category_cache from here.
-
-import os
+# The category-refresh implementation lives here (not in preferences):
+# dependency direction stays core <- preferences. The configured
+# panel_category is read from FrameworkState (written by the preferences
+# module when the preference changes), never imported from preferences.
 
 import bpy
 
 from .state import (
-    _state,
+    state,
     _TOOL_REGISTRY,
     _GROUP_PANELS,
     _GROUP_PANEL_CLASSES,
@@ -35,14 +36,31 @@ from .state import (
 )
 from .discovery import (
     find_class_line,
+    _get_cached_ast,
+    _static_name_value,
 )
 from .diagnostics import (
     _report_diagnostic,
+    _set_issue_severity,
     draw_npanel_registration_warning,
+    SEVERITY_ADVISORY,
 )
-from ..common import error_reports as _reports
 
 __xneko_framework__ = True
+
+
+# ============================================================
+# Tool panel mount mode
+# ============================================================
+# A delegated tool (a callable register()) declares how its panels are
+# hosted. "mount" (the default) moves every panel under the group
+# panel: bl_category is forced onto the group's tab, bl_parent_id is
+# filled, DEFAULT_CLOSED is added. "keep" leaves the author's panel
+# attributes untouched. Plain tool modules (no register()) have no
+# switch; the framework never overrides their panels either way.
+TOOL_PANEL_MODE_MOUNT = "mount"
+TOOL_PANEL_MODE_KEEP = "keep"
+DEFAULT_TOOL_PANEL_MODE = TOOL_PANEL_MODE_MOUNT
 
 
 # ============================================================
@@ -51,7 +69,7 @@ __xneko_framework__ = True
 # The group panel tables live in core/state.py (_GROUP_PANELS /
 # _GROUP_PANEL_CLASSES); this module only creates and registers the
 # classes against them. Visibility is derived from the registry -- no
-# side counter (T11).
+# side counter.
 
 
 def _group_has_loaded_tool(gid):
@@ -60,8 +78,7 @@ def _group_has_loaded_tool(gid):
     The sole visibility rule for group panels: a group stays visible as
     long as it has a loaded tool, and disappears when it has none. A
     tool that failed to load (status FAILED/UNLOADED) does not count,
-    so one failed sibling never hides a group that still runs (T11
-    acceptance).
+    so one failed sibling never hides a group that still runs.
     """
     for tool in _TOOL_REGISTRY.values():
         if tool["group_id"] == gid and tool["status"] == LOADED:
@@ -83,7 +100,7 @@ def _make_group_panel(group_id, display_name, category):
         # that place. A healthy install draws nothing.
         draw_npanel_registration_warning(self.layout)
 
-    return type(
+    cls = type(
         f"XNekoGroupPanel_{safe}",
         (bpy.types.Panel,),
         {
@@ -97,6 +114,11 @@ def _make_group_panel(group_id, display_name, category):
             "draw": _draw,
         },
     )
+    # Group panels are framework-owned: the category refresh moves them
+    # onto a renamed tab, and the mark is what lets it tell them apart
+    # from panels whose category is the author's own.
+    setattr(cls, _FRAMEWORK_CATEGORY_MARK, True)
+    return cls
 
 
 def _live_panel_category():
@@ -105,24 +127,30 @@ def _live_panel_category():
     Group panels are created before preferences.refresh_panel_category()
     has run for the first time, so a hard-coded default here would put
     every group on the add-on's default tab at startup and force a
-    second full rebuild to correct it. Reading the value at creation
-    time makes the first pass correct on its own.
+    second full rebuild to correct it. The configured value lives on
+    FrameworkState (written by the refresh pass and the preferences
+    update callback); when nothing has been written yet, the live
+    preference store is read once and cached back into the state, so
+    the first group-panel pass is correct on its own.
 
     Falls back to "XNeko Tools" whenever the preferences are not
     reachable yet (early register, teardown, or a --background start
     that never builds a full preference store).
     """
-    try:
-        from ..preferences import _state as _st  # local: avoids a cycle
-        addon = bpy.context.preferences.addons.get(_st.PACKAGE)
-        if addon is not None:
-            value = getattr(addon.preferences, "panel_category", "")
-            value = (value or "").strip()
-            if value:
-                return value
-    except Exception:
-        pass
-    return DEFAULT_CATEGORY
+    value = (state.panel_category or "").strip()
+    if not value:
+        try:
+            addon = bpy.context.preferences.addons.get(PACKAGE)
+            if addon is not None:
+                value = (
+                    getattr(addon.preferences, "panel_category", "")
+                    or ""
+                ).strip()
+                if value:
+                    state.panel_category = value
+        except Exception:
+            pass
+    return value or DEFAULT_CATEGORY
 
 
 def register_group_panels(category=None):
@@ -156,7 +184,6 @@ def register_group_panels(category=None):
             except ValueError:
                 pass
             _report_diagnostic(
-                f"[XNeko] group panel {gid} failed: {e}",
                 "group panel registration failed",
                 exc=e,
                 extra={"group": gid},
@@ -175,15 +202,11 @@ def unregister_group_panels():
 
 # Tracks (tool_id, class_name, attr_name) tuples that already produced
 # a child-panel mismatch report, so repeated attach passes (tool
-# enable/disable) do not spam logs with the same warning. Cleared in
-# reset_panel_caches() so a hot reload reports current issues again.
-_reported_child_attr_issues = set()
-
-
-# (tool_id, group_id) pairs already reported as having no group panel.
-# A hot reload or a toggle cycle re-runs attach for the same tool, and a
-# repeated report adds nothing the first one did not say.
-_reported_missing_group = set()
+# enable/disable) do not spam logs with the same warning. Lives on
+# FrameworkState; cleared by reset() so a hot reload reports current
+# issues again.
+def _reported_child_attr_issues():
+    return state.reported_child_attr_issues
 
 
 def _iter_tool_panels(tool):
@@ -194,18 +217,12 @@ def _iter_tool_panels(tool):
 
 
 # The framework-owned category mark. Written onto the class itself by
-# _set_framework_category(), so "did the framework, not the author,
-# choose bl_category" is answered by a marker that travels with the
-# class instead of by membership in a side table (P1-21).
-#
-# A side table had a lifetime problem: teardown cleared it, and the
-# same class objects were then attached again (a register rollback
-# that re-runs the pipeline, an in-place refresh) with the framework's
-# bl_category still sitting in cls.__dict__ -- _has_author_category()
-# mistook that value for the author's own line and reported a phantom
-# "hard-coded bl_category replaced". A marker on the class survives
-# exactly as long as the class does, which is the correct lifetime:
-# it dies with the class and needs no teardown step at all.
+# _set_framework_category() (and on group panels at creation), so "did
+# the framework, not the author, choose bl_category" is answered by a
+# marker that travels with the class instead of by membership in a side
+# table. A marker on the class survives exactly as long as the class
+# does, which is the correct lifetime: it dies with the class and needs
+# no teardown step at all.
 _FRAMEWORK_CATEGORY_MARK = "_xneko_framework_category"
 
 
@@ -214,25 +231,28 @@ def reset_panel_caches():
 
     The framework-owned category marker lives on the classes
     themselves and dies with them, so it needs no clearing here.
-    _reported_child_attr_issues / _reported_missing_group /
-    _reported_category_overrides are cleared so a hot reload or a new
-    discovery pass reports current issues again.
+    The child-attr report dedup set lives on FrameworkState and is
+    cleared by state.reset(); this call keeps the name for callers
+    that only want the panel half of the reset.
 
-    The icon caches moved to core/diagnostics.py in T13 and are
-    cleared by diagnostics._clear_icon_caches() (called alongside this
-    from _initialize_tools / reset_framework_state).
+    The icon caches live in core/diagnostics.py and are cleared by
+    diagnostics._clear_icon_caches() (called alongside this from
+    _initialize_tools / reset_framework_state).
     """
-    _reported_child_attr_issues.clear()
-    _reported_missing_group.clear()
-    _reported_category_overrides.clear()
+    state.reported_child_attr_issues.clear()
 
 
 def _set_framework_category(cls, value):
-    """Assign bl_category and record the class as framework-owned."""
+    """Assign bl_category and record the class as framework-owned.
+
+    The mark is what distinguishes a value the framework chose (the
+    group's category, following the panel category setting) from one
+    the author declared: only marked panels follow a renamed category.
+    """
     cls.bl_category = value
     # setattr, not cls.__dict__[...]: a class __dict__ is a read-only
     # mappingproxy, and RNA classes accept plain Python attributes on
-    # the class object (P1-21).
+    # the class object.
     setattr(cls, _FRAMEWORK_CATEGORY_MARK, True)
 
 
@@ -240,51 +260,11 @@ def _has_author_category(cls):
     """True when the author, not this framework, set bl_category.
 
     A class whose only bl_category came from _set_framework_category()
-    counts as unset, so the framework stays free to update it later.
-
-    This is a reporting predicate, not a policy switch: the framework
-    overrides an author value either way, and uses this only to decide
-    whether the override is worth telling the author about.
+    counts as unset, so the framework stays free to fill the default in.
     """
     if cls.__dict__.get(_FRAMEWORK_CATEGORY_MARK):
         return False
     return _defines_own_attr(cls, "bl_category")
-
-
-# (tool_id, class_name) pairs whose hard-coded bl_category was already
-# reported as replaced. attach runs again on every toggle, and a repeat
-# of the same notice adds nothing. Cleared per discovery pass.
-_reported_category_overrides = set()
-
-
-def _report_category_override(cls, tool_id, author_value, applied_value):
-    """Report once that a tool's own bl_category was replaced.
-
-    The N-panel category is one add-on-wide setting. A tool panel that
-    keeps an author-supplied value lands on a different tab than its
-    own group as soon as the user renames the category, so the value is
-    replaced at mount time. Replacing it silently would leave the
-    author maintaining a line that has no effect, so the first
-    replacement per class is reported through the tool error channel.
-    """
-    cls_name = getattr(cls, "__name__", repr(cls))
-    key = (tool_id, cls_name)
-    if key in _reported_category_overrides:
-        return
-    _reported_category_overrides.add(key)
-    _report_diagnostic(
-        "hard-coded bl_category replaced by the panel category setting",
-        extra={
-            "tool_id": tool_id,
-            "cls": cls_name,
-            "author_value": author_value,
-            "applied": applied_value,
-            "effect": (
-                "the panel follows the add-on's N Panel Category; the "
-                "bl_category line in the tool source has no effect"
-            ),
-        },
-    )
 
 
 def _defines_own_attr(cls, attr_name):
@@ -307,56 +287,83 @@ def _defines_own_attr(cls, attr_name):
     return False
 
 
-def _sync_child_category(cls, parent_cls, tool_id="?", applied_category=None):
-    """Align a child panel's bl_category to its group's category.
+def _tool_panel_mode_of(tool):
+    """Return the declared tool_panel_mode, or the mount default.
 
-    Blender files a child panel under its parent, so a child whose
-    category differs from the parent's is either dropped from the
-    sidebar or filed under a tab of its own (the exact behaviour is
-    version-dependent; see the branch report). Either way the fix is
-    the same: the child follows the parent, always. An author-supplied
-    value is reported once instead of being honoured.
+    The value must be a module-level literal in the tool's source,
+    read through the same AST helper discovery uses for metadata: a
+    non-literal declaration (a call, an f-string) counts as undeclared
+    and mount applies. The decision reads the source, not the module
+    object, so a runtime assignment to tool_panel_mode is ignored.
 
-    ``applied_category`` is the category the framework decided for the
-    whole group. It is passed in explicitly rather than re-read from
-    ``parent_cls`` because a tool may declare its child panels before
-    the parent in the classes tuple: in a single pass the parent's
-    bl_category is then still the pre-framework value when the child is
-    processed, and the child gets synced to the wrong tab (P0-6). With
-    the target supplied by the caller the sync is order-independent;
-    ``parent_cls`` is still used for the space/region consistency check.
+    An invalid value (anything outside mount / keep) records an
+    advisory issue and falls back to mount, so a typo never removes a
+    tool's panel entry point silently.
     """
-    if applied_category is None:
-        applied_category = getattr(
-            parent_cls, "bl_category", DEFAULT_CATEGORY
-        )
-    author_value = (
-        getattr(cls, "bl_category", None)
-        if _has_author_category(cls) else None
+    mod = tool.get("module")
+    path = getattr(mod, "__file__", None)
+    if not path:
+        return DEFAULT_TOOL_PANEL_MODE
+    tree = _get_cached_ast(path)
+    if tree is None:
+        return DEFAULT_TOOL_PANEL_MODE
+    value, found = _static_name_value(tree, "tool_panel_mode")
+    if not found:
+        return DEFAULT_TOOL_PANEL_MODE
+    if value in (TOOL_PANEL_MODE_MOUNT, TOOL_PANEL_MODE_KEEP):
+        return value
+    issue = {
+        "type": "invalid_tool_panel_mode",
+        "tool_id": tool.get("tool_id") or "?",
+        "paths": [path],
+        "severity": SEVERITY_ADVISORY,
+        "error": (
+            f"tool_panel_mode={value!r}; valid values are "
+            f"{TOOL_PANEL_MODE_MOUNT!r} and {TOOL_PANEL_MODE_KEEP!r}"
+        ),
+    }
+    _set_issue_severity(issue)
+    if not any(
+        i.get("type") == issue["type"]
+        and i.get("tool_id") == issue["tool_id"]
+        for i in state.registration_issues
+    ):
+        state.registration_issues.append(issue)
+    _report_diagnostic(
+        "invalid tool_panel_mode; falling back to mount",
+        extra={
+            "tool_id": tool.get("tool_id") or "?",
+            "file": path,
+            "tool_panel_mode": value,
+            "valid": (
+                f"{TOOL_PANEL_MODE_MOUNT!r} or "
+                f"{TOOL_PANEL_MODE_KEEP!r}"
+            ),
+            "severity": SEVERITY_ADVISORY,
+            "effect": "panels are mounted (default behavior)",
+        },
     )
-    _set_framework_category(cls, applied_category)
-    if author_value is not None and author_value != applied_category:
-        _report_category_override(
-            cls, tool_id, author_value, applied_category,
-        )
+    return DEFAULT_TOOL_PANEL_MODE
 
 
 def _check_child_attrs(cls, parent_cls, tool_id):
     """Report (do not modify) mismatched space/region on a child."""
+    reported = _reported_child_attr_issues()
     for attr in ("bl_space_type", "bl_region_type"):
         child_val = getattr(cls, attr, None)
         parent_val = getattr(parent_cls, attr, None)
         if child_val is not None and parent_val is not None \
                 and child_val != parent_val:
             key = (tool_id, cls.__name__, attr)
-            if key in _reported_child_attr_issues:
+            if key in reported:
                 continue
-            _reported_child_attr_issues.add(key)
+            reported.add(key)
             _report_diagnostic(
-                f"child panel {attr} mismatch",
+                "child panel attr mismatch",
                 extra={
                     "tool_id": tool_id,
                     "cls": cls.__name__,
+                    "attr": attr,
                     "child": child_val,
                     "parent": parent_val,
                     "effect": "child panel may not display",
@@ -365,6 +372,30 @@ def _check_child_attrs(cls, parent_cls, tool_id):
 
 
 def attach_panels_to_groups(tool=None):
+    """Mount tool panels onto their group.
+
+    One pass over the classes, independent of declaration order. A panel
+    without bl_parent_id is mounted under the group panel, and
+    DEFAULT_CLOSED is filled in when missing.
+
+    Ownership of bl_category follows the mount mode:
+      - delegated tools (a callable register()): the author-declared
+        tool_panel_mode decides. mount (the default) forces every panel
+        onto the group's category, so a standard add-on's panels land on
+        the tab its directory implies; the class carries the
+        framework-owned mark and follows a renamed category. A
+        bl_parent_id declared inside the tool is kept, so a tool-internal
+        child stays under its declared parent. keep leaves every panel
+        attribute as the author wrote it (except the group-panel mount
+        for a panel with no declared parent, which is the user's only
+        entry point).
+      - plain tool modules (no register()): author-declared values are
+        kept as written; the framework never overrides a declared
+        category.
+
+    A bl_parent_id that resolves to no known panel (a typo or a
+    cross-addon parent) is kept as declared and reported.
+    """
     tools = _TOOL_REGISTRY.values() if tool is None else (tool,)
 
     for t in tools:
@@ -372,135 +403,91 @@ def attach_panels_to_groups(tool=None):
         tool_id = t.get("tool_id", "?")
         group_panel = _GROUP_PANELS.get(gid)
         if group_panel is None:
-            # No group panel to hang the tool panels under: they stay
-            # top-level and Blender files them under its default tab.
-            # This used to return silently, which made it the only panel
-            # failure in this module with no trace at all.
-            key = (tool_id, gid)
-            if key not in _reported_missing_group:
-                _reported_missing_group.add(key)
-                _report_diagnostic(
-                    "group panel missing; tool panels detached",
-                    extra={
-                        "tool_id": tool_id,
-                        "group": gid,
-                        "effect": (
-                            "tool panels appear under Blender's default "
-                            "tab instead of the group"
-                        ),
-                    },
-                )
+            # No group panel: the tool panels keep what they declared
+            # and Blender files them under their own tabs.
             continue
 
-        # A group panel that is no longer registered (a category-refresh
-        # pass that lost it, an unregister that failed) is not a valid
-        # parent. Mounting the tool panels under its bl_parent_id would
-        # point them at a panel Blender no longer knows, dropping them
-        # from the sidebar too. Leave them top-level instead and say so
-        # once (P1-5).
-        group_registered = bool(
-            getattr(group_panel, "is_registered", False)
-        )
-        if not group_registered:
-            key = (tool_id, gid)
-            if key not in _reported_missing_group:
-                _reported_missing_group.add(key)
-                _report_diagnostic(
-                    "group panel not registered; tool panels detached",
-                    extra={
-                        "tool_id": tool_id,
-                        "group": gid,
-                        "effect": (
-                            "tool panels appear under Blender's default "
-                            "tab instead of the group until the panel is "
-                            "rebuilt"
-                        ),
-                    },
-                )
+        # A group panel that is no longer registered is not a valid
+        # parent: mounting under it would point the tool panels at a
+        # panel Blender no longer knows. Leave them as declared.
+        if not bool(getattr(group_panel, "is_registered", False)):
             continue
 
         parent_id = group_panel.bl_idname
 
-        # The category every panel in this tool follows: the group's.
-        # Read once so the child-sync pass and the top-level pass cannot
-        # disagree on it, and so a child declared before its parent still
-        # lands on the final value instead of the parent's stale one
-        # (P0-6).
+        # The default category for this tool's panels: the group's.
+        # Read once so every panel of the tool lands on the same value
+        # regardless of declaration order.
         applied_category = getattr(
             group_panel, "bl_category", DEFAULT_CATEGORY
         )
 
-        # Built once per tool, in a single pass over the classes
-        # (P2-2): _collect_tool_panel_ids() and panel_by_id used to be
-        # two separate traversals of the same tuple.
         panel_by_id = {
             bid: cls for cls, bid in _iter_tool_panels(t) if bid
         }
         tool_panel_ids = set(panel_by_id)
 
-        # Pass 1 -- top-level panels: re-parent to the group and stamp
-        # the category. A child declared before its parent is *not*
-        # touched here; its bl_parent_id points inside the tool, so it
-        # is handled in pass 2 after every top-level parent has its
-        # final category (P0-6).
+        # A standard add-on registers its own panels inside register();
+        # the framework cannot see the classes it registered separately,
+        # so the mount decision applies to the classes it declared.
+        mod = t.get("module")
+        delegated = bool(mod) and callable(getattr(mod, "register", None))
+
+        keep = False
+        if delegated:
+            mode = _tool_panel_mode_of(t)
+            keep = mode == TOOL_PANEL_MODE_KEEP
+
         for cls in t["classes"]:
             try:
                 if not isinstance(cls, type) or not issubclass(cls, bpy.types.Panel):
                     continue
 
                 existing_parent = getattr(cls, "bl_parent_id", "") or ""
+                if existing_parent:
+                    if existing_parent in tool_panel_ids:
+                        # Tool-internal child: keep the declared parent.
+                        parent_panel = panel_by_id.get(existing_parent)
+                        if parent_panel is not None:
+                            _check_child_attrs(cls, parent_panel, tool_id)
+                    elif existing_parent != parent_id:
+                        # Unresolved parent (a typo or a cross-addon
+                        # parent): kept as declared and reported. A
+                        # parent equal to the group's own id is the
+                        # framework's earlier mount; attach runs again
+                        # on every toggle, so it is not an author error.
+                        _report_diagnostic(
+                            "panel bl_parent_id does not resolve",
+                            extra={
+                                "tool_id": tool_id,
+                                "cls": cls.__name__,
+                                "bl_parent_id": existing_parent,
+                                "effect": (
+                                    "kept as declared; the panel may "
+                                    "not display"
+                                ),
+                            },
+                        )
+                else:
+                    # Mounted panels without an author parent hang off
+                    # the group panel, which is the user's only entry
+                    # point: the group panel's poll shows it only while
+                    # at least one tool in the group is LOADED, so a
+                    # panel left standalone would disappear entirely.
+                    cls.bl_parent_id = parent_id
 
-                # Tool-internal child: leave for pass 2.
-                if existing_parent and existing_parent in tool_panel_ids:
-                    continue
-
-                # --- Unresolved bl_parent_id: report and fall back ---
-                #
-                # Covers both typos (the class does not exist) and
-                # cross-addon parents (the parent lives outside this
-                # tool). Both are treated the same way: the panel is
-                # re-parented to the group so it is still reachable,
-                # and the issue is reported so the author can fix it.
-                #
-                # A parent equal to the group's own id is excluded:
-                # attach runs again on every toggle, and by then the
-                # framework already wrote that value. Reporting it
-                # would flag the framework's own work as an author
-                # error, once per startup per tool panel (F-01).
-                if existing_parent and existing_parent != parent_id:
-                    _report_diagnostic(
-                        "panel bl_parent_id does not resolve",
-                        extra={
-                            "tool_id": tool_id,
-                            "cls": cls.__name__,
-                            "bl_parent_id": existing_parent,
-                            "effect": "falling back to group panel",
-                        },
-                    )
-
-                # --- Tool top-level panel: framework takes over ---
-                cls.bl_parent_id = parent_id
-
-                # The framework owns this value. A tool may declare its
-                # own bl_category; keeping it would strand the panel on
-                # a tab of its own the moment the user renames the
-                # category, so it is replaced here -- at mount time,
-                # which is the one place every load path shares:
-                # startup, the preference toggle, preset import,
-                # project-preferences restore and hot reload all end up
-                # in attach before register_class is reached. The
-                # author's value is reported once, not dropped
-                # silently.
-                author_value = (
-                    getattr(cls, "bl_category", None)
-                    if _has_author_category(cls) else None
-                )
-                _set_framework_category(cls, applied_category)
-                if author_value is not None \
-                        and author_value != applied_category:
-                    _report_category_override(
-                        cls, tool_id, author_value, applied_category,
-                    )
+                # Hosted mount: every panel lands on the group's tab so
+                # a tool is found where its directory says it lives.
+                # The framework mark makes the panel follow a renamed
+                # category, like the group panels. Author categories
+                # survive only in standalone mode, where the framework
+                # never touches the class.
+                if delegated:
+                    if keep:
+                        continue
+                    _set_framework_category(cls, applied_category)
+                elif not _has_author_category(cls):
+                    _set_framework_category(cls, applied_category)
 
                 existing = set(getattr(cls, "bl_options", None) or set())
                 if 'DEFAULT_CLOSED' not in existing:
@@ -518,8 +505,6 @@ def attach_panels_to_groups(tool=None):
                     line = find_class_line(mod_file, cls_name)
 
                 _report_diagnostic(
-                    f"[XNeko] attach panel {cls_name} in "
-                    f"{tool_id} failed: {e}",
                     "panel attach to group failed",
                     exc=e,
                     extra={
@@ -531,162 +516,46 @@ def attach_panels_to_groups(tool=None):
                     },
                 )
 
-        # Pass 2 -- tool-internal children: hand over control. Every
-        # top-level parent now carries the final group category from
-        # pass 1, so syncing the children here is order-independent
-        # (P0-6). bl_parent_id and bl_options are left untouched.
-        for cls in t["classes"]:
-            try:
-                if not isinstance(cls, type) or not issubclass(cls, bpy.types.Panel):
-                    continue
-
-                existing_parent = getattr(cls, "bl_parent_id", "") or ""
-                if not (existing_parent and existing_parent in tool_panel_ids):
-                    continue
-
-                parent_panel = panel_by_id.get(existing_parent)
-                if parent_panel is not None:
-                    _sync_child_category(
-                        cls, parent_panel, tool_id,
-                        applied_category=applied_category,
-                    )
-                    _check_child_attrs(cls, parent_panel, tool_id)
-
-            except Exception as e:
-                cls_name = getattr(cls, "__name__", repr(cls))
-
-                mod = t.get("module")
-                mod_file = (
-                    getattr(mod, "__file__", None) if mod else None
-                )
-                line = None
-                if mod_file:
-                    line = find_class_line(mod_file, cls_name)
-
-                _report_diagnostic(
-                    f"[XNeko] attach child panel {cls_name} in "
-                    f"{tool_id} failed: {e}",
-                    "child panel attach to parent failed",
-                    exc=e,
-                    extra={
-                        "tool_id": tool_id,
-                        "cls": cls_name,
-                        "file": mod_file,
-                        "field": f"class {cls_name}",
-                        "line": line,
-                    },
-                )
-
 
 # ============================================================
-# Panel category refresh (with rollback)
+# Panel category refresh
 # ============================================================
-# The refresh implementation moved here from preferences/_panel.py in
-# T11. The cached last-applied category lives here too, so the panel
-# module owns both the state and the pass that advances it.
-
-_last_category = None
-
-
-def _reset_panel_category_cache():
-    global _last_category
-    _last_category = None
+# No last-applied cache: every call re-checks the registered panels
+# against the configured category, which keeps the pass cheap (a
+# per-panel attribute comparison) and removes the stale-cache failure
+# mode entirely.
 
 
 def _panel_is_registered(cls):
     """True if cls is currently registered as an RNA class.
 
-    ``is_registered`` is the direct answer: it is an attribute of every
-    RNA subclass, and Blender's own bpy.utils.load_scripts() uses it to
-    report classes left unregistered at shutdown.
-
-    The previous implementation walked Panel.__mro__ and tested
-    ``cls in base.__subclasses__()``. __subclasses__() returns direct
-    subclasses only, so a panel declared on top of a shared base --
-
-        class _Base(bpy.types.Panel): ...
-        class MyPanel(_Base): ...
-
-    -- was reported as unregistered: _Base is a direct subclass of Panel,
-    MyPanel is not, and _Base is not on Panel.__mro__. Those panels were
-    then skipped by refresh_panel_category() and silently kept the old
-    category for the rest of the session.
-
-    getattr keeps this working if a future build drops the attribute.
-
-    When is_registered is absent, bl_rna is the fallback: every
-    registered RNA class has a populated bl_rna, and an unregistered
-    one does not (a class that was never registered has no RNA
-    definition at all).
+    Delegates to core.loader, the single answer for the whole add-on. The
+    __subclasses__ walk is deliberately not used: it reports direct
+    subclasses only, so a panel declared on top of a shared base would be
+    missed and keep the wrong category.
     """
-    registered = getattr(cls, "is_registered", None)
-    if registered is not None:
-        return bool(registered)
-    try:
-        return bool(cls.bl_rna)
-    except Exception:
-        return False
+    from .loader import _class_is_registered as _impl
+
+    return _impl(cls)
 
 
-def _retry_with_old_category(cls, old_category):
-    """Second attempt at registering cls, reverting the category first.
+def refresh_panel_category():
+    """Re-apply the configured N-panel category to framework-owned panels.
 
-    Reverting only helps when the category is what registration choked
-    on. Blender rejects the whole class for many other reasons -- a
-    bl_parent_id whose parent is gone, a mismatched bl_region_type, a
-    duplicate bl_idname -- and in those cases retrying at the old
-    category is guaranteed to fail too, so the retry is kept only as a
-    cheap last chance and its failure is reported with both messages
-    instead of being swallowed into a bare panel name.
-
-    Returns (ok, error_or_None).
-    """
-    try:
-        _set_framework_category(cls, old_category)
-    except Exception as e:
-        return False, f"revert failed: {e}"
-    try:
-        bpy.utils.register_class(cls)
-        return True, None
-    except Exception as e:
-        return False, e
-
-
-def refresh_panel_category(force=False):
-    """Re-apply the N-panel category to every registered panel.
-
-    This is the correction pass, not the mount path:
-    attach_panels_to_groups() now sets the category on every tool
-    panel before register_class is reached, so a panel that loads
-    later -- toggle, preset import, project restore, hot reload -- is
-    already on the right tab. What is left for this function is a panel
-    that went stale while registered, and the user renaming the
-    category.
+    Only panels the framework mounted (marked framework-owned) follow
+    the setting; an author-declared bl_category is kept as written.
+    This moves the group panels and the default-mounted tool panels
+    onto a renamed tab, and leaves declared independent panels where
+    the author put them.
 
     Only panels Blender currently knows about are touched. A panel that
     is not registered is skipped: unregistering it again would raise,
     and registering it here would double-register it when its owning
     tool loads later.
 
-    A panel that still carries an author-supplied bl_category is
-    adopted here as well, through _set_framework_category(). The
-    category is one add-on-wide setting, and honouring a per-tool value
-    would put that panel on a different tab than its own group. After
-    the assignment the class reports as framework-owned, so the next
-    attach pass treats the value as its own to set rather than as
-    author intent.
-
-    A panel that fails both the new-category register and the rollback
-    retry is reported to the critical channel rather than printed. It is
-    no longer on screen, and the console line is the only trace the user
-    would otherwise have.
-
-    Returns the list of panels that were lost (failed to re-register), so
-    a caller -- e.g. the framework's group-panel mount path -- can decide
-    not to hang tool panels under a parent that no longer exists (P1-5).
+    Returns the list of panels that were lost (failed to re-register).
     The list is empty on a fully successful pass.
     """
-    global _last_category
     prefs = bpy.context.preferences.addons.get(PACKAGE)
     if not prefs:
         return []
@@ -694,9 +563,7 @@ def refresh_panel_category(force=False):
     new_category = (
         prefs.preferences.panel_category or DEFAULT_CATEGORY
     ).strip() or DEFAULT_CATEGORY
-
-    if not force and new_category == _last_category:
-        return []
+    state.panel_category = new_category
 
     all_panels = []
     seen = set()
@@ -714,10 +581,6 @@ def refresh_panel_category(force=False):
             if not (isinstance(cls, type)
                     and issubclass(cls, bpy.types.Panel)):
                 continue
-
-            # Every tool panel follows the global category. Child
-            # panels must match their parent or Blender drops them,
-            # so per-panel bl_category is not honored here.
             if cls in seen:
                 continue
             seen.add(cls)
@@ -726,74 +589,38 @@ def refresh_panel_category(force=False):
     if not all_panels:
         return []
 
-    old_categories = {
-        cls: getattr(cls, "bl_category", DEFAULT_CATEGORY)
-        for cls in all_panels
-    }
-
     live = [cls for cls in all_panels if _panel_is_registered(cls)]
 
-    # Per panel: unregister, set, register, roll back that one panel if
-    # it refuses. The old shape did all three passes over the whole set,
-    # which left every panel unregistered at once: an exception between
-    # the passes (a read-only bl_category, for one) took them all off
-    # screen instead of just the class that caused it.
-    #
-    # A panel already on the target category is left alone. Since the
-    # group panels are created with the configured category and attach
-    # mounts every tool panel on it, a correct startup now reaches here
-    # with nothing to do -- the earlier shape rebuilt every panel twice
-    # per launch to arrive at the value it already had.
+    # Per panel: unregister, set, register. A panel already on the
+    # target category is left alone; an author-declared category is
+    # never touched.
     applied = 0
     kept = 0
     lost = []
     for cls in live:
         cls_name = getattr(cls, "__name__", repr(cls))
-        old_category = old_categories[cls]
 
-        if old_category == new_category:
+        if not cls.__dict__.get(_FRAMEWORK_CATEGORY_MARK):
+            kept += 1
+            continue
+        if getattr(cls, "bl_category", DEFAULT_CATEGORY) == new_category:
             kept += 1
             continue
 
         try:
             bpy.utils.unregister_class(cls)
         except Exception as e:
-            # Still registered, still working: leave it on the old tab.
+            # The class is still registered and still works; leave it on
+            # its current tab.
             lost.append(f"{cls_name}: unregister failed: {e}")
             continue
 
-        _set_framework_category(cls, new_category)
+        cls.bl_category = new_category
         try:
             bpy.utils.register_class(cls)
             applied += 1
-            continue
-        except Exception as first:
-            ok, second = _retry_with_old_category(cls, old_category)
-            if ok:
-                applied += 1
-                continue
-            lost.append(f"{cls_name}: {first} / retry: {second}")
+        except Exception as e:
+            lost.append(f"{cls_name}: {e}")
 
-    if lost:
-        _reports.report_critical_error(
-            "panel category refresh lost panels",
-            extra={
-                "category": new_category,
-                "applied": applied,
-                "unchanged": kept,
-                "panels": "; ".join(lost),
-                "effect": (
-                    "the listed panels are not registered and will not "
-                    "reappear until the add-on is reloaded"
-                ),
-            },
-        )
-
-    # The cache is advanced only after a completed pass. It used to be
-    # written before any work was done: a pass that fell into the
-    # rollback path left the cache claiming a category the panels never
-    # received, and the next call with the same value returned early --
-    # the panels stayed where they were until Blender restarted.
-    _last_category = new_category
     return lost
 

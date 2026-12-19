@@ -15,9 +15,13 @@ license = [
 
 tags = ["3D View", "System"]
 
+[permissions]
+files = "Read and write the user preset and log directories"
+
 [build]
 paths_exclude_pattern = [
     "__pycache__/",
+    "logs/",
 ]
 
 

@@ -1,21 +1,11 @@
 # core/diagnostics.py
-# Registration-issue collection, icon resolution, logging and the
-# discovery entry point (T13).
+# Reporting channels, registration issues and their panel drawing, group
+# icon resolution, the log directory, and the init / reset coordinators.
 #
-# This module is the home of everything the framework needs to explain
-# itself: the two reporting channels (_report_diagnostic, _report_issue),
-# the registration-issue collector and its UI drawing helpers, the
-# group-icon resolution chain (image file -> builtin icon -> text ->
-# keyword fallback), the log directory probe, the plugin version string,
-# and the initialization / state-reset coordinators that the add-on's
-# register() path calls. After the T13 split this is the single
-# definition site of the diagnostic helpers; the discovery, loader and
-# panel modules import from here instead of redefining them.
-#
-# Dependencies point outwards only: state (bottom of the graph), and
-# discovery (AST / source-location helpers used by the icon reader).
-# The coordinator functions import discovery / panels lazily inside the
-# function body, so the module graph stays acyclic.
+# The diagnostic helpers are defined here only; discovery, loader and
+# panels import them. Imports point one way (state, discovery); the
+# coordinators import discovery / panels inside the function body, which
+# keeps the module graph acyclic.
 
 import hashlib
 import json
@@ -26,6 +16,11 @@ import time
 import bpy
 
 from ..common import error_reports as _reports
+from ..common import previews as _previews
+from ..common.atomic_io import (
+    _dir_writable_cache,
+    probe_dir_writable as _is_dir_writable,
+)
 from .state import (
     _state,
     _TOOL_REGISTRY,
@@ -35,14 +30,14 @@ from .discovery import (
     _find_module_assignment,
     _FingerprintCache,
     _CACHE_MISS,
+    _ast_cache,
 )
 
 __xneko_framework__ = True
 
-# Performance budget instrumentation (docs/PERFORMANCE_BUDGET.md). The
-# timing reads are non-blocking: they only print when the debug env var
-# is set AND the budget is exceeded, so the hot paths pay one
-# perf_counter() subtraction and nothing else.
+# Performance budget instrumentation: prints only when the debug env var
+# is set and the budget is exceeded, so a hot path pays one
+# perf_counter() call.
 _PERF_ENV = os.environ.get("XNekoTools_DEBUG_PERF")
 _PERF_BUDGET_INIT = 0.300  # seconds; discovery + registration (20 tools, 4.5 LTS)
 
@@ -52,42 +47,27 @@ _PERF_BUDGET_INIT = 0.300  # seconds; discovery + registration (20 tools, 4.5 LT
 # ============================================================
 LOG_DIR_NAME = "logs"
 
-_dir_writable_cache = {}
-
-
-def _is_dir_writable(folder):
-    """Best-effort check: can we create a file here? Cached per folder."""
-    cached = _dir_writable_cache.get(folder)
-    if cached is not None:
-        return cached
-
-    result = False
-    try:
-        os.makedirs(folder, exist_ok=True)
-        probe = os.path.join(folder, ".write_probe")
-        with open(probe, "w") as handle:
-            handle.write("")
-        os.remove(probe)
-        result = True
-    except OSError:
-        result = False
-
-    _dir_writable_cache[folder] = result
-    return result
-
 
 def get_log_dir():
-    addon_dir = os.path.join(
-        os.path.dirname(os.path.dirname(__file__)), LOG_DIR_NAME
-    )
-    if _is_dir_writable(addon_dir):
-        return addon_dir
-
-    return bpy.utils.user_resource(
-        "CONFIG",
-        path=os.path.join("xneko_tools", LOG_DIR_NAME),
-        create=True,
-    )
+    # extension_path_user expects the top-level extension package name
+    # (bl_ext.<repo>.<id>), while __package__ here is the core submodule.
+    try:
+        log_dir = bpy.utils.extension_path_user(
+            __package__.rpartition(".")[0], path=LOG_DIR_NAME, create=True
+        )
+    except ValueError:
+        # Legacy install: the package is not bl_ext.<repo>.<id>, so
+        # extension_path_user has no extension to map it to.
+        log_dir = None
+    # The writability probe result is cached per directory, so the
+    # create/remove pair runs at most once per folder per session.
+    if log_dir is None or not _is_dir_writable(log_dir):
+        log_dir = bpy.utils.user_resource(
+            "CONFIG",
+            path=os.path.join("xneko_tools", LOG_DIR_NAME),
+            create=True,
+        )
+    return log_dir
 
 
 def _clear_log_caches():
@@ -95,27 +75,101 @@ def _clear_log_caches():
 
 
 # ============================================================
-# Reporting (single definition site, T13)
+# Issue severity model
 # ============================================================
-# The two channels every framework diagnostic goes through. Discovery,
-# loader and panels all import these two names from this module; nothing
-# outside this module implements them anymore.
-def _report_issue(line):
-    print(line)
+# "error" = a tool is broken or lost, "advisory" = it works but the
+# declaration could improve. severity_of() is the only judgement site and
+# treats an unknown type as error, so a new type is never silently muted.
+SEVERITY_ERROR = "error"
+SEVERITY_ADVISORY = "advisory"
+
+_ISSUE_SEVERITY = {
+    "metadata_fallback": SEVERITY_ADVISORY,
+    "tool_id_file_mismatch": SEVERITY_ADVISORY,
+    "hosted_addon_prefs": SEVERITY_ADVISORY,
+}
+
+# Types that are always errors, whatever _ISSUE_SEVERITY says.
+_ISSUE_ERROR_TYPES = frozenset((
+    "import_failed",
+    "invalid_tool_id",
+    "invalid_declaration",
+    "invalid_pref_prop",
+    "collision",
+    "load_failed",
+))
 
 
-def _report_diagnostic(label, console=None, exc=None, extra=None):
-    """Single entry for the two reporting channels.
+def severity_of(issue):
+    """Return SEVERITY_ERROR or SEVERITY_ADVISORY for an issue."""
+    if issue.get("severity"):
+        return issue["severity"]
+    issue_type = issue.get("type", "")
+    if issue_type in _ISSUE_ERROR_TYPES:
+        return SEVERITY_ERROR
+    return _ISSUE_SEVERITY.get(issue_type, SEVERITY_ERROR)
 
-    Console diagnostics and the tool-error file report were issued by
-    two separate calls at every call site, which made it easy for a new
-    diagnostic to send only one channel. This wraps both: ``console``
-    is printed when given, ``label``/``exc``/``extra`` go through
-    error_reports.report_tool_error (P2-17).
-    """
-    if console:
-        print(console)
+
+def _set_issue_severity(issue):
+    """Stamp the declared severity onto an issue record."""
+    issue["severity"] = severity_of(issue)
+    return issue
+
+
+# ============================================================
+# Reporting (single definition site)
+# ============================================================
+# Both reporting helpers are defined here and imported by discovery,
+# loader and panels. Failures the opt-in channel cannot cover (log write
+# failures, top-level register/unregister) go to report_critical_error()
+# from the code that owns them.
+def _report_issue(label, extra=None, exc=None):
+    """Report an issue record: one console line for errors, plus the
+    opt-in reports channel. ``extra`` carries the issue dict itself
+    (type / tool_id / file / line / error), so the console line and
+    the report share the same fields."""
+    if severity_of(extra or {}) == SEVERITY_ERROR:
+        _print_error_line(label, extra)
     _reports.report_tool_error(label, exc=exc, extra=extra)
+
+
+def _report_diagnostic(label, exc=None, extra=None):
+    """Route a diagnostic to the opt-in reports channel.
+
+    ``label``/``exc``/``extra`` go through
+    error_reports.report_tool_error(), which is the single trace for
+    these events. Console output is driven by severity: an error issue
+    prints one locatable line, advisories stay silent, and the
+    traceback never reaches the console (it goes to the report file
+    only).
+    """
+    severity = severity_of(extra or {})
+    if extra and extra.get("type") and severity == SEVERITY_ERROR:
+        _print_error_line(label, extra)
+    _reports.report_tool_error(label, exc=exc, extra=extra)
+
+
+def _print_error_line(label, extra):
+    """Print the one-line console record for an error issue."""
+    try:
+        issue_type = extra.get("type") or label
+        tool_id = extra.get("tool_id") or extra.get("module") or "?"
+        path = extra.get("file") or ""
+        line = extra.get("line")
+        loc = ""
+        if path:
+            loc = str(path)
+            if line:
+                loc += f":{line}"
+        elif extra.get("paths"):
+            loc = str(extra["paths"][0])
+        error = extra.get("error") or label
+        if loc:
+            print(f"[XNeko] {issue_type}: {tool_id} - {loc} - {error}")
+        else:
+            print(f"[XNeko] {issue_type}: {tool_id} - {error}")
+    except Exception:
+        print(f"[XNeko] {label}")
 
 
 # ============================================================
@@ -158,12 +212,15 @@ def collect_registration_issues():
                 "tool_id": tool_id,
                 "paths": paths,
             })
+            _set_issue_severity(_state.registration_issues[-1])
             _report_issue(
-                f"[XNeko] Tool id collision detected: '{tool_id}'. "
-                f"All conflicting tools are disabled."
+                "tool id collision detected",
+                extra={
+                    "tool_id": tool_id,
+                    "paths": ", ".join(paths),
+                    "effect": "all conflicting tools are disabled",
+                },
             )
-            for path in paths:
-                _report_issue(f"[XNeko]   {path}")
             for full_id, _ in entries:
                 collisions_to_remove.append(full_id)
 
@@ -247,11 +304,9 @@ def load_group_icon_preview(group_name, group_path, icon_value):
 
     previews = _state.get_previews()
     # The key carries a digest of the resolved image path, not the group
-    # name alone. Group ids are flat single segments (dir_parts[1:]), so
-    # the name-only key cannot collide today; the real failure is
-    # staleness: a group whose declared icon file changes keeps handing
-    # back the preview loaded for the old file, because the hit below
-    # short-circuits the reload.
+    # name alone: a cache hit below short-circuits the reload, so a
+    # name-only key would keep handing back the preview of a file whose
+    # path changed.
     digest = hashlib.md5(
         image_path.replace(os.sep, "/").lower().encode("utf-8")
     ).hexdigest()[:12]
@@ -259,14 +314,13 @@ def load_group_icon_preview(group_name, group_path, icon_value):
     if key in previews:
         return key
 
-    try:
-        preview = previews.load(key, image_path, "IMAGE")
-    except Exception:
+    preview = _previews.load_icon(previews, image_path, key=key)
+    if preview is None:
         return None
 
     # The Preview object reports the decoded image size, so the
     # dimensions can be checked without a second decode via
-    # bpy.data.images.load() (P2-3).
+    # bpy.data.images.load().
     try:
         width, height = preview.image_size
     except Exception:
@@ -282,9 +336,9 @@ def load_group_icon_preview(group_name, group_path, icon_value):
 
 
 # Bounded group-icon declaration cache. Shares the _FingerprintCache
-# implementation with the AST cache (P2-17); the group count is
-# naturally small, so on overflow the whole map is dropped and
-# rebuilt lazily, which is cheap for a discovery path.
+# implementation with the AST cache; the group count is naturally
+# small, so on overflow the whole map is dropped and rebuilt lazily,
+# which is cheap for a discovery path.
 _group_icon_decl_cache = _FingerprintCache()
 
 
@@ -417,28 +471,41 @@ def draw_registration_issues(self, layout):
         return
 
     box = layout.box()
+
+    # The red box carries errors only; advisory issues are listed in
+    # the Diagnostics section (draw_advisory_issues), so a healthy
+    # dynamic-metadata tool never paints the preferences red.
+    error_issues = [i for i in issues if severity_of(i) == SEVERITY_ERROR]
+    if error_issues:
+        _draw_error_issues(box, error_issues)
+
+    advisory_issues = [
+        i for i in issues if severity_of(i) == SEVERITY_ADVISORY
+    ]
+    if advisory_issues:
+        draw_advisory_issues(box, advisory_issues)
+
+
+def _draw_error_issues(box, issues):
     box.alert = True
     box.label(text="Tool registration issues detected:", icon="ERROR")
-    box.label(
-        text="Resolve by giving each tool a unique tool_id "
-             "that matches its file name."
-    )
+    box.label(text="Each row names the tool and the reason it failed.")
 
     # Cap the per-row listing: a corrupted registry can produce an
     # unbounded issue list, and every entry above is one more UI row in
-    # a preferences box that is already a wall of red (P2-6).
+    # a preferences box that is already a wall of red.
     MAX_ISSUE_ROWS = 10
     for issue in issues[:MAX_ISSUE_ROWS]:
         issue_type = issue.get("type", "")
 
-        if issue_type == "missing_tool_id":
-            box.label(text="Missing required tool_id:")
-        elif issue_type == "invalid_tool_id":
+        if issue_type == "invalid_tool_id":
             box.label(text=f"Invalid tool_id: {issue['tool_id']}")
         elif issue_type == "import_failed":
-            box.label(
-                text=f"Import failed: {issue.get('error', 'unknown error')}"
-            )
+            error = issue.get("error", "unknown error")
+            location = _issue_location(issue)
+            box.label(text=f"Import failed: {error}")
+            if location:
+                box.label(text=f"    at {location}")
         elif issue_type == "invalid_declaration":
             box.label(
                 text=f"Invalid tool declaration: "
@@ -449,23 +516,23 @@ def draw_registration_issues(self, layout):
                 text=f"Invalid preference prop: "
                      f"{issue.get('error', 'unknown error')}"
             )
-        elif issue_type == "tool_id_file_mismatch":
-            box.label(
-                text=f"tool_id / file name mismatch: "
-                     f"{issue.get('tool_id', '?')}"
-            )
         elif issue_type == "collision":
             box.label(
                 text=f"Tool id collision: {issue.get('tool_id', '?')}"
             )
         elif issue_type == "load_failed":
-            box.label(
-                text=f"Failed to load: {issue.get('tool_id', '?')}"
-            )
+            error = issue.get("error", "")
+            label = f"Failed to load: {issue.get('tool_id', '?')}"
+            if error:
+                label += f" - {error}"
+            box.label(text=label)
+        # The three advisory types (tool_id_file_mismatch,
+        # metadata_fallback, hosted_addon_prefs) never reach this red
+        # box: draw_registration_issues routes them to
+        # draw_advisory_issues, which owns their rows.
         else:
-            # Unknown issue types used to be rendered as "Tool id
-            # collision", which is misleading when the type is actually
-            # something else (P2-17).
+            # Name the unknown type instead of showing a generic
+            # "Tool id collision", which would be misleading.
             box.label(
                 text=f"Unknown issue type "
                      f"'{issue.get('type', '?')}': "
@@ -480,22 +547,97 @@ def draw_registration_issues(self, layout):
         )
 
 
+def _issue_location(issue):
+    """Return the 'file:line' location for an issue, or ''."""
+    path = issue.get("file") or ""
+    if not path and issue.get("paths"):
+        path = issue["paths"][0]
+    line = issue.get("line")
+    if not path:
+        return ""
+    if line:
+        return f"{path}:{line}"
+    return path
+
+
+def draw_advisory_issues(layout, issues=None):
+    """Draw the advisory issue summary (one count row + expandable list).
+
+    Advisories do not paint anything red; they live in the
+    Diagnostics section so a normal install stays quiet while the
+    information is still one click away.
+    """
+    if issues is None:
+        issues = [
+            i for i in _state.registration_issues
+            if severity_of(i) == SEVERITY_ADVISORY
+        ]
+    if not issues:
+        return
+
+    box = layout.box()
+    box.label(
+        text=f"{len(issues)} advisory notice(s) (tools still work):",
+        icon="INFO",
+    )
+    for issue in issues[:20]:
+        issue_type = issue.get("type", "?")
+        tool_id = issue.get("tool_id", "?")
+        if issue_type == "metadata_fallback":
+            box.label(
+                text=f"Non-literal metadata, loaded by import: {tool_id}"
+            )
+            box.label(
+                text="Declare the metadata as module-level literals."
+            )
+        elif issue_type == "tool_id_file_mismatch":
+            error = issue.get("error", "")
+            label = f"tool_id / file name mismatch: {tool_id}"
+            if error:
+                label += f" - {error}"
+            box.label(text=label)
+        elif issue_type == "hosted_addon_prefs":
+            box.label(
+                text=f"Hosted add-on preferences unreachable: {tool_id}"
+            )
+            box.label(
+                text="Move them into preference_props "
+                     "(read them through xneko_api)."
+            )
+        else:
+            box.label(text=f"{issue_type}: {tool_id}")
+    hidden = len(issues) - 20
+    if hidden > 0:
+        box.label(
+            text=f"and {hidden} more advisory notice(s)",
+            icon="INFO",
+        )
+
+
 def draw_npanel_registration_warning(layout):
     """Append a compact registration-issue notice to the N panel.
 
     Called from the group panel draw every time a group is open, so it
     must stay cheap: one length check on a list that holds only issues
-    and is empty on a healthy install. A per-row listing lives in the
-    add-on preferences (draw_registration_issues); the N panel only
-    needs to say that something is wrong and where to look.
+    and is empty on a healthy install. Only errors trigger the red
+    bar; advisory-only issues keep the N panel clean. A per-row
+    listing lives in the add-on preferences (draw_registration_issues);
+    the N panel only needs to say that something is wrong and where to
+    look.
     """
-    if not _state.registration_issues:
+    issues = _state.registration_issues
+    if not issues:
+        return
+    error_count = sum(
+        1 for i in issues if severity_of(i) == SEVERITY_ERROR
+    )
+    if not error_count:
         return
 
     box = layout.box()
     box.alert = True
     box.label(
-        text=f"{len(_state.registration_issues)} tool registration issue(s).",
+        text=f"{error_count} tool registration error(s).",
         icon="ERROR",
     )
     box.label(text="See add-on preferences for details.")
@@ -524,14 +666,23 @@ def _initialize_tools():
             "paths": [str(package_name)],
             "error": "addon package not in sys.modules",
         })
+        _set_issue_severity(_state.registration_issues[-1])
         _report_issue(
-            f"[XNeko] {package_name} not found in sys.modules; "
-            f"skipping discovery"
+            "addon package not in sys.modules",
+            extra={
+                "type": "import_failed",
+                "package": package_name,
+                "effect": "skipping discovery",
+            },
         )
         return list(_state.registration_issues)
 
     package_path = module.__path__
     _state.reset_registration()
+    # Drop only the AST entries whose source file changed on disk, so
+    # the discovery pass below re-parses changed files and keeps
+    # unchanged trees cached (mtime-based incremental invalidation).
+    refresh_source_caches()
     discover_tools(package_name, package_path)
     issues = collect_registration_issues()
 
@@ -551,18 +702,39 @@ def _initialize_tools():
                 f"(budget {_PERF_BUDGET_INIT * 1000:.0f}ms)"
             )
 
+    # Startup summary: printed on every init, not only over budget, so
+    # logs carry one line to grep for version / tool / group / issue
+    # counts after every enable or hot reload.
+    print(
+        f"[XNeko] init summary: blender "
+        f"{'.'.join(str(v) for v in bpy.app.version[:2])}, "
+        f"tools {len(_TOOL_REGISTRY)}, "
+        f"groups {len(_state.registered_groups)}, "
+        f"issues {len(issues)}, "
+        f"{time.perf_counter() - _t0:.1f}s"
+    )
+
     return issues
+
+
+def refresh_source_caches():
+    """Drop the AST cache entries whose source file changed on disk.
+
+    The cache stores each file's (mtime_ns, size) stamp, so an
+    incremental sweep only re-reads files whose stamp no longer
+    matches; unchanged files keep their parsed tree across discovery
+    passes. Returns the number of entries dropped.
+    """
+    return _ast_cache.refresh()
 
 
 def reset_framework_state():
     """Drop per-session bookkeeping that must not outlive the add-on.
 
-    Spans every module that keeps process-level caches (P1-20): the
-    AST cache in discovery, the directory-writability probe cache and
-    the icon caches here, and the panel module's report-dedup sets
-    must not hand the next enable stale entries from the previous
-    session. Each module clears its own state; this function only calls
-    the owners.
+    Spans every module that keeps process-level caches: the AST cache in
+    discovery, the directory-writability probe cache and the icon caches
+    here, and the panel module's report-dedup sets. Each module clears
+    its own state; this function only calls the owners.
     """
     from . import panels
     from .discovery import clear_source_caches

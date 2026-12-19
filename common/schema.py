@@ -1,28 +1,26 @@
-"""Schema v3 校验：预设与会话载荷的统一入口。
+"""Envelope validation for XNeko preset payloads.
 
-0.10.x 是破坏性重构窗口（约定 3.3）：旧版（v1 / v2）数据不迁移、
-不半应用，只接受版本恰好等于 SCHEMA_VERSION 的载荷。任何其他
-版本（更旧或更新）都整体拒绝，提示由调用方给出。
+A preset is a named snapshot of the tool set: one entry per tool with
+its enable flag, the tool's declared Blender version bounds and its
+preference values. The envelope gate only checks the type tag; tool
+entries are judged individually when the preset is applied.
 """
 
 __xneko_framework__ = True
 
 FORMAT_TAG = "xneko_prefs"
 
-SCHEMA_VERSION = 3
-
 
 def validate_payload(data):
-    """Return True only for a v3 XNeko payload dict.
+    """Return True only for an XNeko preset dict.
 
-    校验严格按"允许列表"进行：必须是字典、格式标识正确、版本字段
-    存在且等于 3。工具级内容（tools 块）由 prefs_io 的 _classify
-    逐项过滤，这里只做信封级门禁。
+    Allow-list check only: the payload must be a dict and carry the
+    format tag. No version field is consulted; a leftover format version
+    in an older file is ignored. Tool-level content is filtered entry
+    by entry by prefs_io._classify; this is just the envelope gate.
     """
     if not isinstance(data, dict):
         return False
     if data.get("format") != FORMAT_TAG:
-        return False
-    if data.get("version") != SCHEMA_VERSION:
         return False
     return True

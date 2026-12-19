@@ -7,7 +7,6 @@ import bpy
 
 from .. import core
 from ..common import icon_store
-from ..common import project_store
 from . import _state as _st
 from . import _props
 from . import _operators
@@ -21,9 +20,9 @@ _PERF_ENV = os.environ.get("XNekoTools_DEBUG_PERF")
 _PERF_BUDGET_DRAW = 0.002  # seconds; single preference-panel draw
 
 
-# T17: per-status hint text, kept here so the draw path and the
-# regression probe cannot drift. The untested line names the tested
-# maximum; the minor line is one short note.
+# Per-status hint text, kept here so the draw path and the regression
+# probe cannot drift. The untested line names the tested maximum; the
+# minor line is one short note.
 def _untested_hint():
     return (
         f"Tested up to Blender "
@@ -39,12 +38,34 @@ def _incompatible_hint(tool):
     return tool.get("incompatible_reason", "Incompatible")
 
 
+def _needs_hint(tool):
+    """One-line "needs ..." summary for an incompatible tool row.
+
+    Mirrors the requirement the incompatible_reason names: a version
+    bound becomes ``needs X.Y+``, a capability becomes
+    ``needs capability 'x'``. Empty when the reason names neither, so a
+    contract-version mismatch renders no misleading hint. The faint
+    label sits at the end of the toggle row (plan A).
+    """
+    reason = tool.get("incompatible_reason", "")
+    if "requires capability" in reason:
+        start = reason.find("'")
+        end = reason.rfind("'")
+        if start >= 0 and end > start:
+            cap = reason[start + 1:end]
+            return f"needs capability '{cap}'"
+    version_min = tool.get("version_min")
+    if version_min:
+        return f"needs {version_min[0]}.{version_min[1]}+"
+    return ""
+
+
 # Cached group layout for _draw_preferences. Rebuilt only when the toggle
 # set changes, so panel redraws in a session with 500 tools do not rebuild
 # it (or re-measure tab widths) every frame.
 class _GroupsLayout:
     """Derived layout for the tools tab area, computed once per toggle-set
-    change and cached in _st._groups_cache (P2-7).
+    change and cached in _st._groups_cache.
 
     ``groups``       gid -> [toggle items], in toggle order
     ``display_text`` gid -> rendered tab label (cached here so the per-tab
@@ -66,23 +87,23 @@ class _GroupsLayout:
 
 
 def _get_groups(prefs_obj):
-    # Cheap cache key: collection length + a revision bumped on every
-    # toggle-set mutation (P2-8). The old key rebuilt a full tool_id tuple
-    # per draw; this is O(1). Both mutation entry points (init_tool_toggles,
-    # clear_tool_toggles) route through _st._invalidate_groups_cache, which
-    # bumps the revision, so a changed toggle set always invalidates.
+    # Cheap cache key: collection length plus a revision bumped on every
+    # toggle-set mutation, so the lookup is O(1) per draw instead of
+    # rebuilding a tool_id tuple. Both mutation entry points
+    # (init_tool_toggles, clear_tool_toggles) route through
+    # _st._invalidate_groups_cache, which bumps the revision.
     key = (len(prefs_obj.tool_toggles), _st._groups_cache_rev)
     if _st._groups_cache_key == key and _st._groups_cache is not None:
         return _st._groups_cache
 
     groups = {}
     for item in prefs_obj.tool_toggles:
-        tool = core._TOOL_REGISTRY.get(item.tool_id)
+        tool = core._TOOL_REGISTRY.get(item.full_id)
         gid = tool["group_id"] if tool else ""
         groups.setdefault(gid or "(root)", []).append(item)
 
     # Compute display text / prefix / tab width for every group in the
-    # same pass, so the per-frame draw loop only reads them back (P2-7).
+    # same pass, so the per-frame draw loop only reads them back.
     display_text = {}
     prefix = {}
     tab_px = {}
@@ -137,13 +158,13 @@ _TAB_BASE_PX = 38             # fixed padding added to every tab
 _USABLE_WIDTH_MIN = 150       # floor for usable panel width
 _USABLE_WIDTH_GUTTER = 130    # subtracted from the PREFERENCES area width
 _USABLE_WIDTH_FALLBACK = 900  # fallback when window width is unavailable
-_TAB_PX_CACHE_MAX = 512        # hard cap for the per-tab-width cache (P2-26)
+_TAB_PX_CACHE_MAX = 512        # hard cap for the per-tab-width cache
 
 
 def _get_ui_scale():
     # A falsy cached value (0.0 in headless --factory-startup) must not be
-    # trusted: it collapses every tab-width estimate to 0 (P2-11). Only a
-    # truthy positive scale is accepted; otherwise fall back to 1.0.
+    # trusted: it collapses every tab-width estimate to 0. Only a truthy
+    # positive scale is accepted; otherwise fall back to 1.0.
     if _st._ui_scale_cache:
         return _st._ui_scale_cache
     try:
@@ -191,7 +212,7 @@ def _get_usable_width(context):
 
 
 def _char_width_units(ch):
-    """Per-glyph width units used for font-free tab estimation (P2-11).
+    """Per-glyph width units used for font-free tab estimation.
 
     CJK / fullwidth glyphs are roughly twice as wide as ASCII in the UI
     font, so a flat per-character count under-sizes them and lets a
@@ -221,9 +242,9 @@ def _estimate_tab_px(display_text, prefix=""):
     units = sum(_char_width_units(ch) for ch in display_text + prefix)
     value = int((units * _TAB_CHAR_PX + _TAB_BASE_PX) * scale)
     # Bound the cache in case a single group cycle produces a
-    # pathological number of distinct tab texts (P2-26). The normal
-    # lifecycle already clears it via _invalidate_display_text_cache;
-    # this cap is a defensive floor for misbehaving group data.
+    # pathological number of distinct tab texts. The normal lifecycle
+    # already clears it via _invalidate_display_text_cache; this cap is
+    # a defensive floor for misbehaving group data.
     if len(_st._tab_px_cache) >= _TAB_PX_CACHE_MAX:
         _st._tab_px_cache.clear()
     _st._tab_px_cache[key] = value
@@ -235,7 +256,7 @@ def _page_count_for(prefs_obj, context):
 
     Shared by the draw path (which clamps read-only) and the
     shift_tab_page operator (which clamps the stored value), so the
-    page budget can never drift between the two (P2-24).
+    page budget can never drift between the two.
 
     Returns (page_count, tabs_per_page); tabs_per_page is the number of
     group tabs that fit on one page, which the draw path also needs to
@@ -268,37 +289,6 @@ def _draw_preferences(self, context):
     row = layout.row(align=True)
     row.operator("xneko.rescan_tools", icon='FILE_REFRESH')
 
-    # ---------- Project File (collapsible) ----------
-    layout.separator()
-
-    _data, present = project_store.get_project_data()
-
-    header = layout.row(align=True)
-    arrow = 'TRIA_DOWN' if self.project_section_expanded else 'TRIA_RIGHT'
-    header.prop(self, "project_section_expanded",
-                text="", icon=arrow, emboss=False)
-    header.label(text="Project File:", icon='FILE_BLEND')
-
-    spacer = header.row(align=True)
-    spacer.alignment = 'RIGHT'
-    clear_row = spacer.row(align=True)
-    clear_row.enabled = present
-    clear_row.operator("xneko.clear_project_prefs", text="", icon='TRASH')
-
-    if self.project_section_expanded:
-        box = layout.box()
-        col = box.column(align=True)
-        col.prop(self, "save_to_project")
-        col.prop(self, "use_project_prefs")
-
-        info_row = box.row()
-        info_row.enabled = False
-        if present:
-            info_row.label(text="This project carries preferences",
-                           icon='CHECKMARK')
-        else:
-            info_row.label(text="No preferences in this project", icon='INFO')
-
     # ---------- Presets (collapsible) ----------
     layout.separator()
 
@@ -315,7 +305,7 @@ def _draw_preferences(self, context):
 
     if self.presets_section_expanded:
         # Resolve a possibly-stale selected_preset for display without
-        # writing it back (draw must be read-only, P0-11): if the stored
+        # writing it back (draw must be read-only): if the stored
         # preset vanished (deleted from disk, or from an older install),
         # fall back to the sentinel for rendering and operator args. The
         # actual normalization lives in the property's update callback so
@@ -369,10 +359,10 @@ def _draw_preferences(self, context):
             layout.label(text="No tools found", icon='INFO')
         else:
             # Resolve the active group for display without writing it
-            # back (draw must be read-only, P0-11): a stored category
-            # that no longer exists (tools removed, group renamed) falls
-            # back to the first group for this redraw. The stored value
-            # self-heals on the next user tab click via set_active_category.
+            # back (draw must be read-only): a stored category that no
+            # longer exists (tools removed, group renamed) falls back to
+            # the first group for this redraw. The stored value self-heals
+            # on the next user tab click via set_active_category.
             active_gid = self.active_category
             if active_gid not in groups:
                 active_gid = list(groups.keys())[0]
@@ -380,16 +370,15 @@ def _draw_preferences(self, context):
             all_gids = list(groups.keys())
             total = len(all_gids)
 
-            # Tab widths and prefixes were computed once in the group
-            # cache build (P2-7); the per-frame loop no longer re-measures
-            # them or re-looks-up the group registry per tab.
+            # Tab widths and prefixes are computed once during the group
+            # cache build, so this per-frame loop never re-measures them
+            # or re-looks-up the group registry per tab.
             # Page count and per-page tab budget come from the shared
-            # _page_count_for() so draw and shift_tab_page cannot drift
-            # (P2-24).
+            # _page_count_for() so draw and shift_tab_page cannot drift.
             page_count, TABS_PER_PAGE = _page_count_for(self, context)
             # Clamp the current page for this redraw only; the stored
-            # value is left alone so draw stays read-only (P0-11). The
-            # property self-heals when the user shifts pages.
+            # value is left alone so draw stays read-only. The property
+            # self-heals when the user shifts pages.
             page = self.tab_page
             if page >= page_count:
                 page = page_count - 1
@@ -438,13 +427,14 @@ def _draw_preferences(self, context):
 
             main_box = layout.box()
             for item in groups[active_gid]:
-                tool = core._TOOL_REGISTRY.get(item.tool_id)
+                tool = core._TOOL_REGISTRY.get(item.full_id)
 
                 if tool and not tool.get("compatible", True):
                     row = main_box.row(align=True)
                     row.enabled = False
                     row.label(text="", icon='BLANK1')
                     row.prop(item, "enabled", text=item.display_name)
+                    row.label(text=_needs_hint(tool))
                     warn = main_box.row()
                     warn.alert = True
                     warn.label(text=_incompatible_hint(tool), icon='ERROR')
@@ -452,7 +442,7 @@ def _draw_preferences(self, context):
 
                 has_props = bool(tool.get("preference_props")) if tool else False
                 has_draw = callable(tool.get("draw_preferences")) if tool else False
-                # P2-34: a tool whose preference PG failed to register
+                # A tool whose preference PG failed to register
                 # (degraded) still reports preference_props, but
                 # _make_tool_namespace() returns None for it -- the
                 # expand arrow would render and do nothing when clicked.
@@ -461,7 +451,6 @@ def _draw_preferences(self, context):
                 can_expand = (
                     tool is not None
                     and item.enabled
-                    and tool.get("preferences_in_addon") is not False
                     and bool(tool.get("_pref_pg_attr"))
                     and (has_props or has_draw)
                 )
@@ -474,10 +463,10 @@ def _draw_preferences(self, context):
                     row.label(text="", icon='BLANK1')
                 row.prop(item, "enabled", text=item.display_name)
 
-                # T17: status hint under the tool row. Untested (running
-                # above the tested max) gets a yellow "tested up to X"
-                # warning; a minor support version gets one small note.
-                # Incompatible tools are already handled above.
+                # Status hint under the tool row. Untested (running above
+                # the tested max) gets a yellow "tested up to X" warning;
+                # a minor support version gets one small note. Incompatible
+                # tools are already handled above.
                 if tool is not None:
                     status = tool.get("compat_status")
                     if status == "untested":
@@ -532,7 +521,11 @@ def _draw_preferences(self, context):
     if self.diagnostics_section_expanded:
         box = layout.box()
 
+        # ---- Advisory registration notices (outside the red box) ----
+        core.draw_advisory_issues(box)
+
         # ---- Optional: tool-module reports ----
+        box.separator()
         box.prop(self, "enable_error_report")
 
         user_row = box.row(align=True)

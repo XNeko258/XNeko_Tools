@@ -1,36 +1,52 @@
-"""Atomic JSON file writes for XNeko Tools.
+"""Atomic JSON writes: unique temp file, fsync, os.replace.
 
-Single home for the write-to-unique-tmp + fsync + os.replace pattern
-that used to be duplicated in session_store.save_session and
-prefs_io.save_to_file. Both used a fixed ``path + ".tmp"`` name, so two
-Blender instances writing at the same moment truncated the same inode and
-the later os.replace moved a truncated JSON over the good one — silently
-eating the user's session or presets (P0-3).
-
-This module fixes that by:
-  1. giving every write a unique temp name (tempfile.mkstemp), so
-     concurrent processes never touch the same file;
-  2. never deleting the temp file on a failed replace, so data is never
-     silently lost — the unique tmp doubles as a recoverable backup
-     (P1-15);
-  3. retrying the replace a bounded number of times before giving up, to
-     ride out transient destination locks (Windows cloud sync / AV holding
-     the file open for a moment).
+Shared by prefs_io and preset_store. Each write gets its own temp name, so
+two Blender instances cannot truncate the same file; a failed replace keeps
+the temp file as a recoverable copy; and the replace is retried a few times
+to ride out a transient lock (antivirus, cloud sync).
 """
 
 import os
 import json
+import re
 import tempfile
 import time
 
 __xneko_framework__ = True
 
-# A failed os.replace on Windows is usually a transient lock held by
-# another process (antivirus scan, cloud-sync client, the second Blender
-# instance still flushing). A couple of short retries ride that out while
-# staying negligible on a UI thread.
+# A failed os.replace on Windows is usually a momentary lock held by
+# another process; a few short retries clear it without stalling the UI
+# thread.
 _REPLACE_RETRIES = 3
 _REPLACE_RETRY_DELAY = 0.05  # seconds between attempts
+
+_dir_writable_cache = {}
+
+
+def probe_dir_writable(folder):
+    """Return True when a file can be created and removed in ``folder``.
+
+    Creates and deletes a probe file rather than calling os.access, which
+    on Windows only reads the read-only attribute and ignores ACLs. The
+    result is cached per folder.
+    """
+    cached = _dir_writable_cache.get(folder)
+    if cached is not None:
+        return cached
+
+    result = False
+    try:
+        os.makedirs(folder, exist_ok=True)
+        probe = os.path.join(folder, f".write_probe_{os.getpid()}")
+        with open(probe, "w") as handle:
+            handle.write("")
+        os.remove(probe)
+        result = True
+    except OSError:
+        result = False
+
+    _dir_writable_cache[folder] = result
+    return result
 
 
 def atomic_write_json(path, data):
@@ -52,22 +68,21 @@ def atomic_write_json(path, data):
     The destination directory is checked for writability *before*
     tempfile.mkstemp is called. Blender's bundled tempfile re-probes an
     unwritable directory up to ``TMP_MAX`` (10000) times before giving up,
-    which would turn a single unwritable session/preset write into a
-    multi-second to multi-minute UI freeze on add-on disable. Fast-failing
-    here keeps that a one-shot, near-instant ``(False, PermissionError,
-    None)`` (A2 supplemental ticket).
+    which would turn a single unwritable preset write into a multi-second
+    to multi-minute UI freeze. Fast-failing here keeps that a one-shot,
+    near-instant ``(False, PermissionError, None)``.
     """
     folder = os.path.dirname(path) or "."
     tmp_path = None
 
     # Fast-fail on a missing or unwritable destination directory. This is
-    # the common failure mode (session/preset dir held by another user or
+    # the common failure mode (preset dir held by another user or
     # read-only), and it must not enter tempfile's retry loop.
     if not os.path.isdir(folder):
         return False, PermissionError(
             f"atomic write: destination directory does not exist: {folder}"
         ), None
-    if not os.access(folder, os.W_OK):
+    if not probe_dir_writable(folder):
         return False, PermissionError(
             f"atomic write: destination directory is not writable: {folder}"
         ), None
@@ -82,7 +97,7 @@ def atomic_write_json(path, data):
             suffix=".tmp",
         )
         with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=2, ensure_ascii=False)
+            f.write(dumps_readable(data))
             f.flush()
             os.fsync(f.fileno())
 
@@ -123,3 +138,35 @@ def atomic_write_json(path, data):
             except OSError:
                 pass
         return False, e, path
+
+# ============================================================
+# Readable JSON
+# ============================================================
+# A preset is a file the user may open and hand-edit, so objects stay
+# indented two spaces -- but json.dump(indent=2) also explodes every
+# array into one line per element, which turns "blender_version": [4, 5,
+# 18] into nine lines and a four-float colour into six. Arrays whose
+# elements are all scalars are collapsed back onto one line; an array
+# that contains an object or another array keeps the expanded form, so
+# the regex below can never produce malformed output.
+_FLAT_ARRAY_RE = re.compile(r"\[\s*\n((?:\s*[^\[\]{}\n]+,?\s*\n)+?)\s*\]")
+
+
+def _collapse_flat_arrays(text):
+    """Put scalar-only arrays back on a single line."""
+    def _one_line(match):
+        items = [
+            line.strip().rstrip(",")
+            for line in match.group(1).splitlines()
+            if line.strip()
+        ]
+        return "[" + ", ".join(items) + "]"
+
+    return _FLAT_ARRAY_RE.sub(_one_line, text)
+
+
+def dumps_readable(data):
+    """Serialise ``data`` as indented JSON with inline scalar arrays."""
+    return _collapse_flat_arrays(
+        json.dumps(data, indent=2, ensure_ascii=False)
+    )

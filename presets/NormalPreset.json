@@ -1,0 +1,209 @@
+{
+  "format": "xneko_prefs",
+  "plugin_version": "0.10.0",
+  "blender_version": [
+    4,
+    5,
+    18
+  ],
+  "tools": {
+    "quick_eye_bone": {
+      "enabled": true,
+      "version_min": [
+        4,
+        2,
+        0
+      ],
+      "version_max": null,
+      "prefs": {
+        "eye_marker_color": [
+          0.20000000298023224,
+          1.0,
+          0.20000000298023224,
+          1.0
+        ],
+        "eye_marker_snap_color": [
+          1.0,
+          0.800000011920929,
+          0.10000000149011612,
+          1.0
+        ],
+        "eye_marker_size": 8.0,
+        "snap_sensitivity": 0.10000000149011612,
+        "eye_bone_name_l": "Eye.L",
+        "eye_bone_name_r": "Eye.R",
+        "bone_name_ctrl_master": "Eye.Control.C",
+        "bone_name_ctrl_l": "Eye.Control.L",
+        "bone_name_ctrl_r": "Eye.Control.R",
+        "bone_name_ctrl_pupil": "Eye.Control.Pupil",
+        "ctrl_offset_dist": 0.05000000074505806,
+        "ctrl_length": 0.009999999776482582
+      }
+    },
+    "quick_rotate": {
+      "enabled": true,
+      "version_min": [
+        4,
+        2,
+        0
+      ],
+      "version_max": null,
+      "prefs": {}
+    },
+    "rig_prep": {
+      "enabled": false,
+      "version_min": [
+        4,
+        2,
+        0
+      ],
+      "version_max": null,
+      "prefs": {}
+    },
+    "vertex_group_to_bones": {
+      "enabled": false,
+      "version_min": [
+        4,
+        2,
+        0
+      ],
+      "version_max": null,
+      "prefs": {}
+    },
+    "rename_constraints": {
+      "enabled": true,
+      "version_min": [
+        4,
+        2,
+        0
+      ],
+      "version_max": null,
+      "prefs": {}
+    },
+    "trigger_sfx": {
+      "enabled": false,
+      "version_min": [
+        4,
+        2,
+        0
+      ],
+      "version_max": null,
+      "prefs": {}
+    },
+    "clean_groups": {
+      "enabled": true,
+      "version_min": [
+        4,
+        2,
+        0
+      ],
+      "version_max": null,
+      "prefs": {}
+    },
+    "vertex_groups_plus": {
+      "enabled": true,
+      "version_min": [
+        4,
+        2,
+        0
+      ],
+      "version_max": null,
+      "prefs": {
+        "wheel_acceleration": false,
+        "scroll_step": 1,
+        "max_scroll_step": 10,
+        "accel_step": 1,
+        "wheel_fast_ms": 150,
+        "wheel_slow_ms": 400
+      }
+    },
+    "rename_modifiers": {
+      "enabled": true,
+      "version_min": [
+        4,
+        2,
+        0
+      ],
+      "version_max": null,
+      "prefs": {}
+    },
+    "node_group_clean": {
+      "enabled": true,
+      "version_min": [
+        4,
+        2,
+        0
+      ],
+      "version_max": null,
+      "prefs": {}
+    },
+    "rainbow_noodle": {
+      "enabled": false,
+      "version_min": [
+        4,
+        2,
+        0
+      ],
+      "version_max": null,
+      "prefs": {}
+    },
+    "anim_data_cleaner": {
+      "enabled": true,
+      "version_min": [
+        4,
+        2,
+        0
+      ],
+      "version_max": null,
+      "prefs": {}
+    },
+    "sync_names": {
+      "enabled": true,
+      "version_min": [
+        4,
+        2,
+        0
+      ],
+      "version_max": null,
+      "prefs": {}
+    },
+    "apply_to_basis": {
+      "enabled": true,
+      "version_min": [
+        4,
+        2,
+        0
+      ],
+      "version_max": null,
+      "prefs": {}
+    },
+    "shape_key_plus": {
+      "enabled": true,
+      "version_min": [
+        4,
+        2,
+        0
+      ],
+      "version_max": null,
+      "prefs": {
+        "wheel_acceleration": false,
+        "scroll_step": 1,
+        "max_scroll_step": 10,
+        "accel_step": 1,
+        "wheel_fast_ms": 150,
+        "wheel_slow_ms": 400
+      }
+    },
+    "shapekey_linker": {
+      "enabled": true,
+      "version_min": [
+        4,
+        2,
+        0
+      ],
+      "version_max": null,
+      "prefs": {}
+    }
+  },
+  "name": "NormalPreset"
+}

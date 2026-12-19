@@ -7,35 +7,23 @@ __xneko_framework__ = True
 from ._state import PACKAGE                                        # noqa: F401
 from . import _state as _state
 
-# Session
-from ._session import (                                            # noqa: F401
-    _push_suppress_session,
-    _pop_suppress_session,
-    _write_session,
-    cancel_session_timer,
-    _flush_session_timer,
-    _flush_session_now,
-    apply_session_diff,
-)
-
 # Props / namespace / toggles / handlers
 from ._props import (                                              # noqa: F401
     XNekoToolToggle,
     _ToolPrefNamespace,
     get_tool_prefs,
     _on_toggle,
-    _on_use_project_prefs_toggle,
     init_tool_toggles,
     load_enabled_tools,
     clear_tool_toggles,
     _on_load_post,
-    _on_save_pre,
 )
 
 # Operators / presets
 from ._operators import (                                          # noqa: F401
     NONE_PRESET_ID,
     XNEKO_ApplyPresetEntry,
+    XNEKO_OT_apply_report,
     iter_preference_operators,
     _PREFERENCE_OPERATOR_CLASSES,
 )
@@ -44,14 +32,11 @@ from ._operators import (                                          # noqa: F401
 from ._draw import _draw_preferences                               # noqa: F401
 
 # Panel category
-# The refresh implementation moved to core/panels.py in T11; the
-# preference facade keeps forwarding the two names so existing callers
-# (__init__.py lifecycle, hot reload) do not change. There is no
-# _panel module anymore -- a single implementation, owned by the panel
-# module.
+# The refresh implementation lives in core/panels.py; the preference
+# facade keeps forwarding the name so existing callers (__init__.py
+# lifecycle, hot reload) do not change.
 from ..core.panels import (                                  # noqa: F401
     refresh_panel_category,
-    _reset_panel_category_cache,
 )
 
 # Lifecycle
@@ -59,8 +44,6 @@ from ._lifecycle import (                                          # noqa: F401
     build_preferences_class,
     install_preferences,
     uninstall_preferences,
-    register_tool_preference_classes,
-    unregister_tool_preference_classes,
     hot_reload_tools,
 )
 
@@ -85,10 +68,10 @@ def __getattr__(name):
 def __dir__():
     """Expose every forwardable name so dir() is honest.
 
-    P0-15: the facade only had __getattr__ with no __dir__, so
-    dir(preferences) omitted XNekoPreferences / _build_generation and
-    every other symbol that is only reachable through forwarding. The
-    union of this module's own globals and _state's names is exactly
-    the set getattr(this_module, name) can satisfy.
+    The facade only had __getattr__ with no __dir__, so dir(preferences)
+    omitted XNekoPreferences and every other symbol that is only
+    reachable through forwarding. The union of this module's own globals
+    and _state's names is exactly the set getattr(this_module, name) can
+    satisfy.
     """
     return sorted(set(globals()) | set(dir(_state)))

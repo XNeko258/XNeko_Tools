@@ -1,23 +1,13 @@
 # core/state.py
-# Sole owner of the plugin's registry and runtime state (T09).
+# Registry, records and every mutable global the add-on shares.
 #
-# Everything mutable that the rest of the add-on shares lives here:
-# the tool registry, the group-panel tables, the plugin state object,
-# and the constants other modules must agree on. Other modules import
-# FROM this module; nothing here imports framework modules, so it sits
-# at the bottom of the dependency graph.
-#
-# Group-panel visibility is NOT stored here: it is derived from the
-# registry (a group with a loaded tool is visible), so the side counter
-# that used to live here was removed in T11.
-#
-# The tool records are ToolRecord objects that deliberately keep a
-# dict-style access layer (get / keys / items / __getitem__ /
-# __setitem__ / __contains__), so the not-yet-migrated call sites in
-# core and preferences/ keep working unchanged. That shim is a
-# transition measure, not the target: later tasks move call sites onto
-# attribute access, and the shim goes away with them.
+# All of it lives on one FrameworkState instance; the module-level names
+# below are views onto that object, so importers and reset() see the same
+# values. Nothing here imports from core, which keeps this module at the
+# bottom of the dependency graph.
 import bpy
+
+from ..common import previews as _previews
 
 __xneko_framework__ = True
 
@@ -25,25 +15,18 @@ __xneko_framework__ = True
 # ============================================================
 # Package constants
 # ============================================================
-# Add-on package name, e.g. "XNeko_Tools" or
-# "bl_ext.user_default.XNeko_Tools". For an extension install the
-# package of this module is "bl_ext.user_default.XNeko_Tools.core" and
-# the key that bpy.context.preferences.addons uses is the package
-# itself, never "bl_ext": rsplit (not split) keeps that true.
+# Add-on package name as preferences.addons keys it: "XNeko_Tools", or
+# "bl_ext.user_default.XNeko_Tools" when installed as an extension.
+# rsplit keeps the repository part out of the key.
 PACKAGE = __package__.rsplit(".", 1)[0]
 
-# Default N-panel sidebar category. Hoisted from preferences/_state.py
-# so a rename stays a one-line change.
 DEFAULT_CATEGORY = "XNeko Tools"
 
 
 # ============================================================
-# Tool state machine (T09: the vocabulary T10+ builds on)
+# Tool state machine
 # ============================================================
-# Every tool record carries exactly one status, chosen from this set.
-# The values are plain strings so record["status"] == "loaded"
-# comparisons keep working; the names are the contract downstream
-# tasks rely on, so they must not be renamed casually.
+# The one status a tool record carries at a time.
 DISCOVERED = "discovered"        # seen by discovery, not yet compatible-checked
 INCOMPATIBLE = "incompatible"    # discovered but fails the version/compat check
 LOADED = "loaded"                # registered and running
@@ -62,11 +45,9 @@ TOOL_STATUSES = (
 # ============================================================
 # Tool record
 # ============================================================
-# Fields mirror the legacy 24-key registry dict one for one (T09 step
-# 3), plus status / incompatible_reason and the private fields the
-# load pipeline writes back into records. __slots__ keeps records
-# small and makes typo'd attribute writes fail loudly instead of
-# silently creating stray attributes.
+# Declared tool metadata plus the fields the load pipeline writes back.
+# __slots__ keeps records small and turns a misspelled attribute write
+# into a TypeError.
 class ToolRecord:
     __slots__ = (
         "module_name",
@@ -77,9 +58,7 @@ class ToolRecord:
         "display_name",
         "enabled_by_default",
         "classes",
-        "preference_classes",
         "preference_props",
-        "preferences_in_addon",
         "draw_preferences",
         "scene_props",
         "on_load",
@@ -88,30 +67,23 @@ class ToolRecord:
         "version_max",
         "compatible",
         "incompatible_reason",
-        # T17: the compatibility result carried verbatim from
-        # compat.check_compatibility() (status / support_level) plus the
-        # can-load flag. "compatible" is True for both STATUS_COMPATIBLE
-        # and STATUS_UNTESTED: an untested tool must still be loadable,
-        # only the UI warns about it. The defaults are literal strings to
-        # keep this module free of a compat import (dependency graph
-        # bottom); the values are the compat constants spelled here.
+        # Compatibility verdict from compat.check_compatibility().
+        # "compatible" also covers an untested tool: it loads, only the UI
+        # warns. The defaults repeat compat's constants as literals so this
+        # module needs no compat import.
         "compat_status",
         "support_level",
         "loaded",
         "status",
-        # T10: the tool's declared compatibility contract. contract_version
-        # is compared against compat.CONTRACT_VERSION at discovery time;
-        # required_capabilities are the closed capability keys from
-        # compat.CAPABILITY_KEYS the tool needs to run.
+        # Declared compatibility contract, checked at discovery time.
         "contract_version",
         "required_capabilities",
-        # Written by the load pipeline; not part of the declared tool.
+        # Written by the load pipeline, not declared by the tool.
         "_pref_pg_cls",
         "_pref_pg_attr",
         "_loaded_scene_props",
         "unregister_failures",
-        # T16: per-tool resource ledger (core/loader.ToolContext). Created
-        # on load, cleaned up before teardown, None while unloaded.
+        # Per-tool resource ledger (core/loader.ToolContext).
         "ctx",
     )
 
@@ -124,9 +96,7 @@ class ToolRecord:
         self.display_name = ""
         self.enabled_by_default = True
         self.classes = ()
-        self.preference_classes = ()
         self.preference_props = {}
-        self.preferences_in_addon = True
         self.draw_preferences = None
         self.scene_props = {}
         self.on_load = None
@@ -146,7 +116,6 @@ class ToolRecord:
         self._loaded_scene_props = None
         self.unregister_failures = []
         self.ctx = None
-        self.ctx = None
         for key, value in fields.items():
             if key not in self.__slots__:
                 raise TypeError(
@@ -154,7 +123,7 @@ class ToolRecord:
                 )
             setattr(self, key, value)
 
-    # ---- dict-style shim (transitional; see module docstring) ----
+    # ---- dict-style access, so call sites may use either form ----
     def __getitem__(self, key):
         try:
             return getattr(self, key)
@@ -181,111 +150,189 @@ class ToolRecord:
 
 
 # ============================================================
-# Plugin state
+# Framework state (single mutable object)
 # ============================================================
-class PluginState:
+# Holds every mutable global that must survive enable / hot reload /
+# disable; reset() clears it in one call. preferences._state writes the
+# preferences-owned fields, core modules only read them. The panel
+# category lives here so core/panels.py never imports preferences.
+class FrameworkState:
     def __init__(self):
+        # ---- tool registry and group-panel tables (core-owned) ----
+        self.tool_registry = {}
+        self.tool_id_index = None
+        self.group_panels = {}
+        self.group_panel_classes = []
+
+        # ---- plugin state (groups / issues / previews) ----
         self.registered_groups = {}
         self.registration_issues = []
         self.icon_previews = None
 
-    def reset_registration(self):
-        self.registered_groups.clear()
-        self.registration_issues = []
+        # ---- preferences-side caches and counters ----
+        self.links_by_author_cache = None
+        self.preset_cache = None
+        self.groups_cache = None
+        self.groups_cache_key = None
+        self.groups_cache_rev = 0
+        self.display_text_cache = {}
+        self.active_apply_op = None
+        self.pref_prefix_map = {}
+        self.registered_pg_classes = []
+        self.ui_scale_cache = None
+        self.usable_width_key = None
+        self.usable_width_value = 0
+        self.tab_px_cache = {}
+        self.suppress_panel_category_refresh = 0
 
-    def clear(self):
-        if self.icon_previews is not None:
-            try:
-                bpy.utils.previews.remove(self.icon_previews)
-            except Exception:
-                pass
-            self.icon_previews = None
+        # ---- dynamic preferences class / instance ----
+        self.preferences_cls = None
+        self.cached_prefs_obj = None
+        self.prefs_initialized = False
+        self.toggle_in_progress = False
 
-        self.registered_groups.clear()
-        self.registration_issues = []
+        # ---- core/loader.py toggle suppression counter ----
+        self.suppress_toggle_load = 0
+
+        # ---- core/panels.py report dedup set ----
+        self.reported_child_attr_issues = set()
+
+        # ---- core/loader.py idname ownership cache ----
+        # {rna_root_name: {bl_idname: class}} for classes other add-ons
+        # registered. Valid for one load batch only.
+        self.idname_owners = None
+        self.idname_batch_depth = 0
+
+        # ---- core/loader.py scene-prop ownership registry ----
+        # {scene_prop_name: full_id}: blocks a second tool from silently
+        # taking a name, and scopes unload to the owning tool.
+        self.scene_props_owners = {}
+
+        # ---- configured N-panel category (written by preferences) ----
+        self.panel_category = ""
 
     def get_previews(self):
         if self.icon_previews is None:
-            self.icon_previews = bpy.utils.previews.new()
+            self.icon_previews = _previews.new_previews()
         return self.icon_previews
 
+    def release_previews(self):
+        if self.icon_previews is not None:
+            _previews.remove_previews(self.icon_previews)
+            self.icon_previews = None
 
-_state = PluginState()
+    def invalidate_tool_id_index(self):
+        """Drop the cached tool_id -> tool index; rebuilt on next use."""
+        self.tool_id_index = None
+
+    def reset(self):
+        """Clear every field and release previews. Idempotent."""
+        self.release_previews()
+        self.registered_groups.clear()
+        self.registration_issues.clear()
+        self.tool_registry.clear()
+        self.group_panels.clear()
+        self.group_panel_classes.clear()
+        self.tool_id_index = None
+        self.links_by_author_cache = None
+        self.preset_cache = None
+        self.groups_cache = None
+        self.groups_cache_key = None
+        self.groups_cache_rev = 0
+        self.display_text_cache.clear()
+        self.active_apply_op = None
+        self.pref_prefix_map.clear()
+        self.registered_pg_classes.clear()
+        self.ui_scale_cache = None
+        self.usable_width_key = None
+        self.usable_width_value = 0
+        self.tab_px_cache.clear()
+        self.suppress_panel_category_refresh = 0
+        self.preferences_cls = None
+        self.cached_prefs_obj = None
+        self.prefs_initialized = False
+        self.toggle_in_progress = False
+        self.suppress_toggle_load = 0
+        self.reported_child_attr_issues.clear()
+        self.idname_owners = None
+        self.idname_batch_depth = 0
+        self.scene_props_owners.clear()
+        self.panel_category = ""
+
+
+state = FrameworkState()
 
 
 # ============================================================
-# Registries
+# Module-level accessors (forward to `state`)
 # ============================================================
-# The tool registry: full module name -> ToolRecord. Sole owner of
-# every registered tool.
-_TOOL_REGISTRY = {}
+# Read-write views on the objects state owns. reset() clears them in
+# place instead of rebinding, so an importer of _TOOL_REGISTRY sees the
+# cleared registry.
+def _reset_registration():
+    state.registered_groups.clear()
+    # load_failed / collision survive a rediscovery so the panel keeps
+    # naming the failing tool; a later successful load clears its own.
+    kept = [
+        i for i in state.registration_issues
+        if i.get("type") in ("load_failed", "collision")
+    ]
+    state.registration_issues.clear()
+    state.registration_issues.extend(kept)
 
-# Group panel tables. _GROUP_PANELS maps group_id -> registered panel
-# class; _GROUP_PANEL_CLASSES keeps the registration order for clean
-# unregistration. The classes themselves are created and registered by
-# core/panels.py (T11); this module only owns the tables.
-_GROUP_PANELS = {}
-_GROUP_PANEL_CLASSES = []
+
+def _clear_plugin_state():
+    state.release_previews()
+    state.registered_groups.clear()
+    state.registration_issues.clear()
+
+_state = type("_PluginStateView", (), {
+    "registered_groups": property(lambda self: state.registered_groups),
+    "registration_issues": property(lambda self: state.registration_issues),
+    "icon_previews": property(
+        lambda self: state.icon_previews,
+        lambda self, value: setattr(state, "icon_previews", value),
+    ),
+    "get_previews": lambda self: state.get_previews(),
+    "reset_registration": lambda self: _reset_registration(),
+    "clear": lambda self: _clear_plugin_state(),
+})()
+
+
+_TOOL_REGISTRY = state.tool_registry
+_GROUP_PANELS = state.group_panels
+_GROUP_PANEL_CLASSES = state.group_panel_classes
 
 
 # ============================================================
 # Short-id helpers
 # ============================================================
 def get_short_id(full_id):
-    """Single source of truth for full_id -> short_id.
+    """Return the declared tool_id for a full module id, or None.
 
-    Returns None when the id is not a registered tool. There is
-    deliberately no name-guessing fallback: the previous one returned
-    ``full_id.rsplit(".", 1)[-1]``, which only agrees with the declared
-    tool_id while every module happens to be named after its tool_id.
-    Nothing enforces that, so an unregistered id used to resolve to a
-    second, silent identity for the same tool. A caller that needs a
-    key for an unknown id now gets None and must decide what to do,
-    instead of writing a plausible-looking wrong key into a preset.
-
-    In practice every in-tree caller iterates _TOOL_REGISTRY, so the
-    registry branch always hits and None is never returned.
+    None means "not a registered tool". The id is never guessed from the
+    module path, which would invent a key for a tool that does not exist.
     """
-    tool = _TOOL_REGISTRY.get(full_id)
+    tool = state.tool_registry.get(full_id)
     if tool is None:
         return None
     return tool.get("tool_id") or None
 
 
-# _TOOL_REGISTRY is keyed by full module name. Public accessors such
-# as preferences.get_tool_prefs() look tools up by their short tool_id,
-# which would otherwise be a linear scan over _TOOL_REGISTRY.values()
-# on every call. This lazy reverse index maps tool_id -> tool so those
-# lookups are O(1). It is invalidated whenever the registry structure
-# changes (discovery, collision removal, external registration,
-# unload-all clear) and rebuilt lazily on the next get_tool_by_id().
-_TOOL_ID_INDEX = None
-
-
 def _invalidate_tool_id_index():
-    """Drop the cached tool_id -> tool index.
-
-    Call after any structural change to _TOOL_REGISTRY (adding,
-    removing, or replacing entries). The index is rebuilt lazily on
-    the next get_tool_by_id(), so invalidation is cheap and there is
-    no risk of a stale mapping.
-    """
-    global _TOOL_ID_INDEX
-    _TOOL_ID_INDEX = None
+    state.invalidate_tool_id_index()
 
 
 def get_tool_by_id(tool_id):
-    """Return the registered tool record for a short tool_id, or None.
+    """Return the tool record for a short tool_id, or None.
 
-    O(1) lookup backed by a lazily-built reverse index. The index is
-    kept consistent by _invalidate_tool_id_index() at every structural
-    registry change.
+    O(1) via a lazily built reverse index; code that changes the registry
+    calls _invalidate_tool_id_index().
     """
-    global _TOOL_ID_INDEX
-    if _TOOL_ID_INDEX is None:
-        _TOOL_ID_INDEX = {
+    if state.tool_id_index is None:
+        state.tool_id_index = {
             tool.get("tool_id"): tool
-            for tool in _TOOL_REGISTRY.values()
+            for tool in state.tool_registry.values()
             if tool.get("tool_id")
         }
-    return _TOOL_ID_INDEX.get(tool_id)
+    return state.tool_id_index.get(tool_id)

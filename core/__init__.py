@@ -1,8 +1,7 @@
 """XNeko Tools core package.
 
-The single-module core.py became the core package in T08; since T13 the
-package is a plain re-export facade with no attribute forwarding. Each
-submodule owns one responsibility:
+The package is a plain re-export facade with no attribute forwarding.
+Each submodule owns one responsibility:
 
     state        registry, plugin state, constants (bottom of the graph)
     compat       version / capability compatibility judgement (pure)
@@ -43,7 +42,8 @@ from .state import (                                           # noqa: E402
     UNLOADED,
     TOOL_STATUSES,
     ToolRecord,
-    PluginState,
+    FrameworkState,
+    state,
     _state,
     _TOOL_REGISTRY,
     _GROUP_PANELS,
@@ -87,6 +87,7 @@ from .discovery import (                                       # noqa: E402
     _find_module_assignment,
     find_assignment_line,
     find_class_line,
+    static_preference_props,
     clear_source_caches,
     discover_tools,
 )
@@ -101,6 +102,10 @@ from .diagnostics import (                                     # noqa: E402
     get_log_dir,
     _report_issue,
     _report_diagnostic,
+    severity_of,
+    _set_issue_severity,
+    SEVERITY_ERROR,
+    SEVERITY_ADVISORY,
     get_plugin_version,
     collect_registration_issues,
     is_image_path,
@@ -110,8 +115,10 @@ from .diagnostics import (                                     # noqa: E402
     resolve_group_icon,
     build_group_registry,
     draw_registration_issues,
+    draw_advisory_issues,
     draw_npanel_registration_warning,
     _initialize_tools,
+    refresh_source_caches,
     reset_framework_state,
 )
 
@@ -125,14 +132,10 @@ from .panels import (                                          # noqa: E402
     reset_panel_caches,
     _set_framework_category,
     _has_author_category,
-    _report_category_override,
     _defines_own_attr,
-    _sync_child_category,
     _check_child_attrs,
     attach_panels_to_groups,
-    _reset_panel_category_cache,
     _panel_is_registered,
-    _retry_with_old_category,
     refresh_panel_category,
 )
 
@@ -150,4 +153,6 @@ from .loader import (                                          # noqa: E402
     push_toggle_suppress,
     pop_toggle_suppress,
     is_toggle_suppressed,
+    begin_idname_batch,
+    end_idname_batch,
 )

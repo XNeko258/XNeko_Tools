@@ -1,8 +1,10 @@
 """Serialization + preset file I/O for XNeko preferences.
 
-Export / compatibility preview / import of preference payloads, plus
-atomic JSON file read/write. Project-file (scene custom property)
-storage lives in project_store.py.
+A preset is a named snapshot: every registered tool with its enable
+flag, version bounds and preference values. Save / load / apply of such
+a snapshot, plus atomic JSON file read/write. Runtime state itself is
+not stored here -- it lives in the add-on preferences (native
+userpref persistence).
 """
 
 import os
@@ -11,20 +13,25 @@ import time
 import bpy
 
 from . import atomic_io
+from . import error_reports as _reports
 from . import schema
 
 
 __xneko_framework__ = True
 
 # Performance budget instrumentation (docs/PERFORMANCE_BUDGET.md): every
-# session/preset disk write is timed; only prints when the env var is set
+# preset disk write is timed; only prints when the env var is set
 # AND the budget is exceeded, so the hot path pays one perf_counter pair.
 _PERF_ENV = os.environ.get("XNekoTools_DEBUG_PERF")
-_PERF_BUDGET_WRITE = 0.010  # seconds; single session/preset file write
+_PERF_BUDGET_WRITE = 0.010  # seconds; single preset file write
 
 FORMAT_TAG = schema.FORMAT_TAG
 
-SCHEMA_VERSION = schema.SCHEMA_VERSION
+# Preset string values longer than this are refused at apply time.
+MAX_PREF_STRING = 4096
+
+# Decimals kept when a float preference is snapshotted (see _json_safe).
+FLOAT_DIGITS = 6
 
 
 # ============================================================
@@ -32,7 +39,7 @@ SCHEMA_VERSION = schema.SCHEMA_VERSION
 # ============================================================
 def _normalize_version(v):
     """Coerce a version sequence to a 3-tuple of ints, or None if it
-    cannot be parsed (P1-10).
+    cannot be parsed.
 
     A malformed value (a float like 4.5, a dotted string like "4.5",
     or any non-int component) must never raise: it is reported as None
@@ -69,9 +76,12 @@ def _iter_all_tools(core):
     for full_id, tool in core._TOOL_REGISTRY.items():
         short = _short_id(core, full_id)
         if not short:
-            print(
-                f"[XNeko] tool '{full_id}' has no usable tool_id; "
-                f"skipped from preset export"
+            _reports.report_tool_error(
+                "tool has no usable tool_id",
+                extra={
+                    "tool_id": full_id,
+                    "effect": "skipped from preset export",
+                },
             )
             continue
         yield short, full_id, tool
@@ -86,35 +96,18 @@ def _plugin_version():
 
 
 def _blender_version():
-    return ".".join(str(x) for x in bpy.app.version[:3])
+    return list(bpy.app.version[:3])
 
 
-def _tool_version_bounds(tool):
-    """Return (min, max) version bounds for a tool.
+def format_blender_version(value):
+    """Render a stored blender_version field for display.
 
-    Prefer the bounds cached on the tool record at discovery time.
-    Unloaded tools (module=None) previously exported null bounds and
-    lost compatibility checks. The live-module read is kept as a
-    fallback for external callers.
+    Accepts the list written by export_prefs and the dotted string an
+    older preset may carry, so a label never shows a raw Python list.
     """
-    minv = _normalize_version(tool.get("version_min"))
-    maxv = _normalize_version(tool.get("version_max"))
-    if minv is not None or maxv is not None:
-        return (
-            list(minv) if minv else None,
-            list(maxv) if maxv else None,
-        )
-
-    module = tool.get("module")
-    if module is None:
-        return None, None
-
-    minv = _normalize_version(getattr(module, "blender_version_min", None))
-    maxv = _normalize_version(getattr(module, "blender_version_max", None))
-    return (
-        list(minv) if minv else None,
-        list(maxv) if maxv else None,
-    )
+    if isinstance(value, (list, tuple)):
+        return ".".join(str(x) for x in value)
+    return str(value)
 
 
 def _set_tool_enabled(core, full_id, enabled):
@@ -122,7 +115,7 @@ def _set_tool_enabled(core, full_id, enabled):
 
     Returns the tri-state from core: None (unknown id), False (failed
     load / incompatible), True (reached). A caller that needs to
-    distinguish "unknown" from "failed" must branch on None (P0-13).
+    distinguish "unknown" from "failed" must branch on None.
     """
     return core.set_tool_enabled(full_id, enabled)
 
@@ -134,10 +127,10 @@ def _json_safe(value):
     """Snapshot a preference value as plain Python data.
 
     RNA array views (bpy_prop_array) hold a pointer into the owning
-    PropertyGroup's C-side storage. Storing one of those in the
-    hot-reload snapshot and then rebuilding the PG class leaves a
-    dangling pointer, which crashes pyrna the next time setattr()
-    reads it. Converting to a plain list here severs the reference.
+    PropertyGroup's C-side storage. Storing one of those in a preset
+    payload and then rebuilding the PG class leaves a dangling pointer,
+    which crashes pyrna the next time setattr() reads it. Converting to
+    a plain list here severs the reference.
     """
     to_list = getattr(value, "to_list", None)
     if callable(to_list):
@@ -149,7 +142,7 @@ def _json_safe(value):
     # reference) must not pass through verbatim into the JSON payload: it
     # would become an unserializable object and crash json.dump. Recurse
     # into both keys and values so every nested entry is snapshotted as
-    # plain data (P1-11).
+    # plain data.
     if isinstance(value, dict):
         try:
             return {_json_safe(k): _json_safe(v) for k, v in value.items()}
@@ -161,6 +154,12 @@ def _json_safe(value):
             return [_json_safe(v) for v in value]
         except Exception:
             pass
+    # A float32 RNA property reads back as 0.20000000298023224, which
+    # bloats every colour and scale in the payload and makes a hand-edited
+    # file look wrong. Six decimals is finer than any preference this
+    # add-on stores (colours, sizes, angles, timings).
+    if isinstance(value, float):
+        return round(value, FLOAT_DIGITS)
     return value
 
 
@@ -193,8 +192,7 @@ def _validate_pref_value(pg, local_name, value):
     refused before it reaches pyrna.
 
     This also serves as a second line of defence for values that
-    come from a stale session.json or a shared preset written by an
-    older version.
+    come from a preset written by another build.
     """
     try:
         prop = pg.bl_rna.properties.get(local_name)
@@ -208,8 +206,21 @@ def _validate_pref_value(pg, local_name, value):
     except Exception:
         array_len = 0
 
-    # Scalar property: accept as-is.
+    # Scalar property: the value has to match the RNA type, so a
+    # hand-edited or cross-build preset cannot hand a string to a bool.
     if array_len <= 0:
+        if not _scalar_type_ok(prop, value):
+            return False
+        if prop.type == 'STRING' and len(value) > MAX_PREF_STRING:
+            _reports.report_tool_error(
+                "preset string value exceeds limit",
+                extra={
+                    "prop": local_name,
+                    "length": len(value),
+                    "max": MAX_PREF_STRING,
+                },
+            )
+            return False
         return True
 
     # Array property: must be a sequence of the exact expected
@@ -227,9 +238,13 @@ def _validate_pref_value(pg, local_name, value):
         return False
 
     if len(seq) != array_len:
-        print(
-            f"[XNeko] refusing malformed array for '{local_name}': "
-            f"expected {array_len} items, got {len(seq)}"
+        _reports.report_tool_error(
+            "refusing malformed array value",
+            extra={
+                "prop": local_name,
+                "expected": array_len,
+                "got": len(seq),
+            },
         )
         return False
 
@@ -240,86 +255,128 @@ def _validate_pref_value(pg, local_name, value):
             isinstance(x, (int, float)) and not isinstance(x, bool)
             for x in seq
         )
+    if prop.type == 'STRING':
+        if any(
+            isinstance(x, str) and len(x) > MAX_PREF_STRING
+            for x in seq
+        ):
+            _reports.report_tool_error(
+                "preset string array value exceeds limit",
+                extra={
+                    "prop": local_name,
+                    "max": MAX_PREF_STRING,
+                },
+            )
+            return False
+        return True
+    return True
+
+
+def _scalar_type_ok(prop, value):
+    """Reject a scalar value that the RNA type cannot hold.
+
+    Numeric RNA properties accept the JSON number shapes (an int for a
+    float field is normal after a round trip); anything else, including
+    a string handed to a bool, is refused so the caller can report the
+    field as skipped instead of raising from setattr.
+    """
+    if value is None:
+        return False
+    if prop.type == 'BOOLEAN':
+        return isinstance(value, (bool, int))
+    if prop.type == 'INT':
+        return isinstance(value, int) and not isinstance(value, bool)
+    if prop.type == 'FLOAT':
+        return isinstance(value, (int, float)) and not isinstance(value, bool)
+    if prop.type == 'STRING':
+        return isinstance(value, str)
     return True
 
 
 def _apply_tool_preferences(prefs_obj, tool, values):
-    if not values:
-        return
+    """Write snapshot values onto a tool's live preference group.
 
+    Only fields that exist on the live group and accept the value are
+    written; every other field keeps its current value and is returned
+    as (tool_id, key, reason) so the caller can name it in the apply
+    report.
+    """
+    short = tool.get("tool_id") or "?"
     attr = tool.get("_pref_pg_attr")
     if not attr:
-        return
+        return [(short, "*", "No preference store")]
     pg = getattr(prefs_obj, attr, None)
     if pg is None:
-        return
+        return [(short, "*", "No preference store")]
 
+    skipped = []
     for local_name, value in values.items():
         if not hasattr(pg, local_name):
+            skipped.append(
+                (short, local_name, f"Field '{local_name}' no longer exists")
+            )
             continue
         if not _validate_pref_value(pg, local_name, value):
+            skipped.append(
+                (short, local_name, f"Field '{local_name}' value rejected")
+            )
             continue
         try:
             setattr(pg, local_name, value)
         except Exception as e:
-            print(
-                f"[XNeko] failed to apply pref '{local_name}' "
-                f"for '{tool.get('tool_id', '?')}': {e}"
+            skipped.append(
+                (short, local_name, f"Field '{local_name}' write failed")
             )
+            _reports.report_tool_error(
+                "failed to apply pref value",
+                exc=e,
+                extra={
+                    "tool_id": short,
+                    "prop": local_name,
+                },
+            )
+    return skipped
+
 
 # ============================================================
 # Export
 # ============================================================
-def export_prefs(prefs_obj, core, name=""):
+def export_prefs(prefs_obj, core):
+    """Snapshot the whole tool set as a preset payload."""
     enabled_map = {
-        it.tool_id: bool(it.enabled) for it in prefs_obj.tool_toggles
+        it.full_id: bool(it.enabled) for it in prefs_obj.tool_toggles
     }
 
     data = {
         "format": FORMAT_TAG,
-        "name": name,
-        # Schema version. Readers reject any file with version != 3, so a
-        # preset written by a newer build is never half-applied by an
-        # older one, and a v1/v2 file is not half-applied either (T06).
-        "version": SCHEMA_VERSION,
         "plugin_version": _plugin_version(),
         "blender_version": _blender_version(),
         "tools": {},
     }
+    disabled = []
 
     for short, full_id, tool in _iter_all_tools(core):
-        # T17: incompatible tools are skipped from the payload and the
-        # reason is recorded (console channel, matching the skip lines
-        # above). Untested tools (compat_status "untested") export
-        # normally: they may load, and a preset carrying them stays
-        # complete for T18's version-boundary audit.
-        if not tool.get("compatible", True):
-            print(
-                f"[XNeko] preset export skipped {short}: "
-                f"{tool.get('incompatible_reason', 'incompatible')}"
-            )
+        enabled = enabled_map.get(
+            full_id, bool(tool.get("enabled_by_default", True))
+        )
+        # A disabled tool is recorded by name only: it will not be loaded
+        # when the preset is applied, so its values are unreadable noise.
+        # The absence of a per-tool version bound is deliberate too -- the
+        # bound is a property of the tool in *this* build, and the apply
+        # side reads it from the live record instead of trusting a snapshot.
+        if not enabled:
+            disabled.append(short)
             continue
-
-        minv, maxv = _tool_version_bounds(tool)
-        entry = {
-            "__enabled__": enabled_map.get(
-                full_id, bool(tool.get("enabled_by_default", True))
-            ),
-            "__version_min__": minv,
-            "__version_max__": maxv,
-            # T17: the tool's declared contract version travels with the
-            # entry so a later audit (T18) can tell which authoring
-            # contract each preset row was written against. Not used for
-            # apply-time decisions -- the live tool record is.
-            "__contract_version__": tool.get("contract_version"),
-        }
-
-        prefs_values = _collect_tool_preferences(prefs_obj, tool)
-        if prefs_values:
-            entry["preferences"] = prefs_values
-
+        entry = {}
+        prefs = _collect_tool_preferences(prefs_obj, tool)
+        if prefs:
+            entry["prefs"] = prefs
+        # The empty entry is kept on purpose: it is the only evidence that
+        # the preset wants this tool enabled.
         data["tools"][short] = entry
 
+    if disabled:
+        data["disabled"] = disabled
     return data
 
 
@@ -327,97 +384,98 @@ def export_prefs(prefs_obj, core, name=""):
 # Compatibility preview (dry-run)
 # ============================================================
 def _classify(core, data):
+    """Split a payload into (applied, tool_skips, field_skips, unreadable)
+    without touching state.
+
+    The only whole-payload failure is "not an XNeko preset": the format
+    tag is the type marker, no version field is consulted, and a leftover
+    format version in an old file is ignored. Every entry that cannot be
+    applied lands in the skipped lists with a human-readable reason, so
+    the caller can report exactly what stayed at its current value
+    instead of dropping it silently.
+
+    ``applied``     list of (short, "enable"|"disable")
+    ``tool_skips``  list of (short, reason) for whole-tool refusals
+    ``field_skips`` list of (short, key, reason) for per-field refusals
+    ``unreadable``  list of (short, reason) for malformed entries
+
+    Two payload shapes are accepted. The current one stores enabled tools
+    under "tools" (with an optional "prefs" block) and disabled ones as a
+    flat "disabled" list of short ids. The older shape put every tool
+    under "tools" with an "enabled" flag plus per-tool version bounds;
+    those bounds are read but ignored now, because the live tool record
+    already carries the authoritative ones.
+    """
     # The payload must be a dict before any .get() is safe. A top-level
     # list/string (bad BOM/JSON) must fail loudly instead of raising
-    # AttributeError mid-loop (P1-11 / P1-12).
+    # AttributeError mid-loop.
     if not isinstance(data, dict):
         raise ValueError("XNeko preferences payload must be a dict")
 
     if data.get("format") != FORMAT_TAG:
         raise ValueError("Not an XNeko preferences file")
 
-    # Schema version gate (T06): only version 3 is supported. A v1/v2
-    # file is an old-format preset ("旧版预设不再支持"), and a newer
-    # build's file must not be half-applied. Both fail loudly.
-    file_version = data.get("version")
-    if not schema.validate_payload(data):
-        if isinstance(file_version, int) and file_version < SCHEMA_VERSION:
-            raise ValueError(
-                f"XNeko preferences file version {file_version} is "
-                f"no longer supported; this build reads v{SCHEMA_VERSION} "
-                f"only"
-            )
-        raise ValueError(
-            f"XNeko preferences file version {file_version!r} is not "
-            f"supported by this build"
-        )
-
-    bv = tuple(bpy.app.version[:3])
-
     saved_tools = data.get("tools")
     if saved_tools is None:
         saved_tools = {}
     if not isinstance(saved_tools, dict):
+        # A malformed tools block fails the whole payload: nothing can
+        # be applied and every entry would be unreadable anyway.
         raise ValueError("XNeko preferences 'tools' must be a dict")
+
+    saved_disabled = data.get("disabled")
+    if saved_disabled is None:
+        saved_disabled = []
+    if not isinstance(saved_disabled, list):
+        saved_disabled = []
 
     available = {}
     for short, _full, tool in _iter_all_tools(core):
         available[short] = tool
 
     applied = []
-    skipped = []
+    tool_skips = []
+    field_skips = []
+    unreadable = []
 
     for short, saved in saved_tools.items():
         if not isinstance(saved, dict):
-            skipped.append((short, "Malformed entry"))
+            unreadable.append((short, "Malformed entry"))
             continue
 
         tool = available.get(short)
         if tool is None:
-            skipped.append((short, "Module not installed"))
+            tool_skips.append((short, "Tool not installed (removed or renamed in this build)"))
             continue
 
         if not tool.get("compatible", True):
-            skipped.append(
+            tool_skips.append(
                 (short, tool.get("incompatible_reason", "Incompatible"))
             )
             continue
 
-        minv = _normalize_version(saved.get("__version_min__"))
-        maxv = _normalize_version(saved.get("__version_max__"))
-        # P1-10: a present-but-malformed version field must be skipped and
-        # reported, not silently ignored (which would half-apply) nor
-        # crash. Absent fields (None raw) are fine: no constraint.
-        if saved.get("__version_min__") is not None and minv is None:
-            skipped.append((short, "Bad version_min field"))
-            continue
-        if saved.get("__version_max__") is not None and maxv is None:
-            skipped.append((short, "Bad version_max field"))
-            continue
-        if minv and bv < minv:
-            skipped.append(
-                (short, f"Requires Blender {'.'.join(map(str, minv))}+")
-            )
-            continue
-        if maxv and bv > maxv:
-            skipped.append(
-                (short,
-                 f"Supports Blender up to {'.'.join(map(str, maxv))}")
-            )
-            continue
-
-        target = bool(saved.get("__enabled__", True))
-        # T17: an untested tool is applied like any other. The warning
-        # is surfaced by the callers (import_prefs prints it, the Apply
-        # dialog shows it per row), so the applied entry keeps its
-        # two-tuple shape for preview_compatibility / import_prefs.
+        target = bool(saved.get("enabled", True))
+        # An untested tool is applied like any other. The warning is
+        # surfaced by the callers (import_prefs reports it, the Apply
+        # dialog shows it per row).
         applied.append((short, "enable" if target else "disable"))
 
-    return applied, skipped
+    for short in saved_disabled:
+        if not isinstance(short, str):
+            unreadable.append((str(short), "Malformed disabled entry"))
+            continue
+        tool = available.get(short)
+        if tool is None:
+            tool_skips.append((short, "Tool not installed (removed or renamed in this build)"))
+            continue
+        if not tool.get("compatible", True):
+            tool_skips.append(
+                (short, tool.get("incompatible_reason", "Incompatible"))
+            )
+            continue
+        applied.append((short, "disable"))
 
-
-def preview_compatibility(core, data):
-    return _classify(core, data)
+    return applied, tool_skips, field_skips, unreadable
 
 
 # ============================================================
@@ -426,18 +484,30 @@ def preview_compatibility(core, data):
 def import_prefs(prefs_obj, core, data, only_tools=None):
     """Apply a preset to the live add-on state.
 
+    Applying overwrites only what the preset names and what still
+    matches: a tool that is gone, out of its version range, or a field
+    that no longer exists keeps its current value and is reported.
+
     ``only_tools`` is the sole filter for which entries are acted on: when
     given, every short id outside the set is skipped and recorded as
     "Deselected". Callers that present a per-entry checkbox UI build this
     set instead of filtering the loop themselves, so the two layers cannot
     disagree about what was applied.
 
+    Returns (applied, tool_skips, field_skips, unreadable):
+      applied     list of (short, "enable"|"disable") that were acted on
+      tool_skips  list of (short, reason) for whole-tool refusals
+      field_skips list of (short, key, reason) for per-field refusals
+      unreadable  list of (short, reason) for malformed entries
+
     Each entry that is acted on is reported back exactly once, in one of
-    the two returned lists. An entry is never silently dropped: a short id
+    the returned lists. An entry is never silently dropped: a short id
     whose registry entry disappeared between classification and apply is
-    recorded in the skipped list like any other refused entry.
+    recorded in the skipped list like any other refused entry, and a
+    single refused field is recorded alongside the tool it belongs to.
     """
-    applied, skipped = _classify(core, data)
+    applied, tool_skips, _field_skips, unreadable = _classify(core, data)
+    field_skips = list(_field_skips)
 
     saved_tools = data.get("tools", {})
 
@@ -445,10 +515,10 @@ def import_prefs(prefs_obj, core, data, only_tools=None):
     for short, full, _tool in _iter_all_tools(core):
         short_to_full[short] = full
 
-    toggles = {it.tool_id: it for it in prefs_obj.tool_toggles}
+    toggles = {it.full_id: it for it in prefs_obj.tool_toggles}
 
     applied_out = []
-    skipped_out = list(skipped)
+    skipped_out = [(short, reason) for short, reason in tool_skips]
 
     for short, info in applied:
         if only_tools is not None and short not in only_tools:
@@ -463,8 +533,12 @@ def import_prefs(prefs_obj, core, data, only_tools=None):
             skipped_out.append((short, "No longer registered"))
             continue
 
-        saved_entry = saved_tools.get(short, {})
-        target = bool(saved_entry.get("__enabled__", True))
+        saved_entry = saved_tools.get(short) or {}
+        # ``info`` is the verdict from _classify and is authoritative:
+        # a tool listed under "disabled" has no entry in saved_tools at
+        # all, so falling back to saved_entry["enabled"] would default to
+        # True and enable exactly the tools the preset turned off.
+        target = (info == "enable")
 
         item = toggles.get(full_id)
         loaded = True
@@ -487,37 +561,44 @@ def import_prefs(prefs_obj, core, data, only_tools=None):
             skipped_out.append((short, "Failed to load"))
             continue
 
-        # T17: an untested tool is applied and the importer says so
-        # (console channel; the Apply dialog adds its own per-row
-        # warning). The hint is informational, not a gate.
+        # An untested tool is applied and the importer says so (reports
+        # channel; the Apply dialog adds its own per-row warning). The
+        # hint is informational, not a gate.
         tool = core._TOOL_REGISTRY.get(full_id)
         if tool is not None and \
                 tool.get("compat_status") == "untested":
-            print(
-                f"[XNeko] applied {short}: untested on this Blender "
-                f"({_blender_version()}); "
-                f"tested up to "
-                f"{'.'.join(map(str, core.TESTED_MAX))}"
+            _reports.report_tool_error(
+                "applied untested tool",
+                extra={
+                    "tool_id": short,
+                    "blender": ".".join(str(x) for x in bpy.app.version[:3]),
+                    "tested_up_to": ".".join(map(str, core.TESTED_MAX)),
+                },
             )
 
-        values = saved_entry.get("preferences")
-        # P1-11: the per-tool "preferences" block must be a dict. A list or
-        # scalar would crash _apply_tool_preferences on values.items(); a
-        # malformed block is skipped (and reported) rather than allowed to
-        # abort the whole import.
+        values = saved_entry.get("prefs")
+        # The per-tool "prefs" block must be a dict. A list or scalar
+        # would crash on values.items(); a malformed block is skipped
+        # (and reported) rather than allowed to abort the whole import.
         if not isinstance(values, dict):
             if values is not None:
-                skipped_out.append((short, "Malformed preferences block"))
-                continue
-            values = {}
-        if target and values:
-            tool = core._TOOL_REGISTRY.get(full_id)
-            if tool is not None:
+                field_skips.append((short, "*", "Malformed prefs block"))
+                values = {}
+        if target and values and tool is not None:
+            field_skips.extend(
                 _apply_tool_preferences(prefs_obj, tool, values)
+            )
 
         applied_out.append((short, info))
 
-    return applied_out, skipped_out
+    # Fold per-field and per-entry refusals into the flat skip list, so
+    # a caller that only needs (applied, skipped) has every rejection
+    # in one place; the structured lists carry the detail.
+    skipped_out += [
+        (short, reason) for short, _key, reason in field_skips
+    ]
+    skipped_out += list(unreadable)
+    return applied_out, skipped_out, field_skips, unreadable
 
 
 # ============================================================
@@ -527,15 +608,14 @@ def save_to_file(path, data):
     """Write data as JSON atomically. Returns True on success.
 
     Raises only when the destination itself is unwritable; a failure
-    is propagated so callers that surface it to the user (presets,
-    project prefs) can report it, instead of a half-written file
-    being mistaken for a successful save.
+    is propagated so callers that surface it to the user can report it,
+    instead of a half-written file being mistaken for a successful save.
 
     Uses a unique temp file (see atomic_io) so concurrent Blender
-    instances never truncate the same inode (P0-3), and keeps the
-    unique tmp as a recoverable backup on a failed replace instead of
-    deleting it (P1-15). The raised error is the replace exception; the
-    backup lives next to the destination.
+    instances never truncate the same inode, and keeps the unique tmp
+    as a recoverable backup on a failed replace instead of deleting it.
+    The raised error is the replace exception; the backup lives next to
+    the destination.
     """
     folder = os.path.dirname(path)
     if folder:
@@ -552,32 +632,24 @@ def save_to_file(path, data):
     if not ok:
         # Preserve the "propagate failure" contract: the caller decides
         # how to surface it. The unique tmp is retained by atomic_io as
-        # a backup; re-raise the original error (P0-3 / P1-15).
+        # a backup; re-raise the original error.
         if error is None:
             error = RuntimeError(
                 f"atomic write of '{path}' failed without an exception"
             )
         raise error
-    if _PERF_ENV:
-        _dt = time.perf_counter() - _t0
-        if _dt > _PERF_BUDGET_WRITE:
-            print(
-                f"[XNeko] perf: save_to_file "
-                f"{_dt * 1000:.1f}ms "
-                f"(budget {_PERF_BUDGET_WRITE * 1000:.0f}ms)"
-            )
     return True
 
 
 def load_from_file(path):
     # utf-8-sig strips a leading UTF-8 BOM that some editors/text
     # re-exports prepend; a BOM under plain utf-8 would make json.load
-    # fail on the first token (P1-12).
+    # fail on the first token.
     with open(path, "r", encoding="utf-8-sig") as f:
         data = json.load(f)
     # A top-level list/string must not survive: callers call data.get()
     # on the result, which would raise AttributeError on anything but a
-    # dict. Fail here with a clear message (P1-12).
+    # dict. Fail here with a clear message.
     if not isinstance(data, dict):
         raise ValueError("XNeko preferences file must contain a dict")
     return data

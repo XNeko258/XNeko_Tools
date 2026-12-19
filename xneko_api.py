@@ -7,7 +7,7 @@ the addon can be installed / uninstalled / hot-reloaded underneath a
 loaded tool without this module ever caching a stale reference.
 
 The lazily re-exported ``ToolContext`` exists for type annotations and
-documentation only; T16 implements it and imports it here.
+documentation only; it is implemented in core.loader and imported here.
 """
 __xneko_framework__ = True
 
@@ -30,7 +30,7 @@ def report_critical_error(label, exc=None, extra=None):
     return _report(label, exc=exc, extra=extra)
 
 
-# ToolContext (T16) is re-exported lazily so tool modules can import it
+# ToolContext is re-exported lazily so tool modules can import it
 # without the facade dragging its implementation into the startup chain.
 # The import only resolves on first access; until then the name is
 # absent and __getattr__ fails in the standard AttributeError way
@@ -50,6 +50,5 @@ def __getattr__(name):
 
 def __dir__():
     # The lazily resolved names above are real attrs of this module
-    # (getattr can satisfy them), so dir() must list them too (T08
-    # established the honest-__dir__ convention on the core facade).
+    # (getattr can satisfy them), so dir() must list them too.
     return sorted(set(globals()) | {"ToolContext", "PACKAGE"})

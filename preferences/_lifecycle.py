@@ -9,7 +9,6 @@ from bpy.props import (
 )
 
 from .. import core
-from ..common import prefs_io
 from ..common import error_reports as _reports
 from . import _state as _st
 from . import _props
@@ -20,6 +19,78 @@ __xneko_framework__ = True
 
 
 # ==================================================
+# Deferred hot reload (operator-side quick half + one-shot timer)
+# ==================================================
+# The heavy half of a hot reload (rescan -> prefs rebuild -> panel
+# mount -> tool load) blocks the event loop for ~287 ms. The operator
+# runs the quick half (unload_all_tools + cache drop) synchronously,
+# then schedules the heavy half as a one-shot timer so the UI stays
+# interactive between the click and the reload completing.
+#
+# The timer callback only touches data interfaces (the tool registry
+# and the preferences instance); it never reads context attributes
+# (context.active_object etc.) that may be incomplete inside a timer.
+_HOT_RELOAD_TIMER_FN = None
+_reload_in_progress = False
+
+
+def _finish_hot_reload_timer():
+    """Run the deferred heavy half; one-shot, always returns None."""
+    global _HOT_RELOAD_TIMER_FN, _reload_in_progress
+    try:
+        ok, msg = hot_reload_tools()
+        if not ok:
+            _reports.report_tool_error(
+                "hot reload (deferred) failed",
+                extra={"message": msg},
+            )
+    except Exception as e:
+        _reports.report_tool_error(
+            "hot reload (deferred) raised",
+            exc=e,
+        )
+    _HOT_RELOAD_TIMER_FN = None
+    _reload_in_progress = False
+    return None
+
+
+def begin_hot_reload():
+    """Run the quick half of a hot reload synchronously.
+
+    Returns (success, message). On success the heavy half is scheduled
+    as a one-shot timer that runs it, resets the re-entry guard and
+    unregisters itself by returning None. The operator calls this only
+    when a window exists; headless callers (no event loop) keep calling
+    hot_reload_tools() directly.
+    """
+    global _HOT_RELOAD_TIMER_FN, _reload_in_progress
+    if _reload_in_progress:
+        return True, "Hot reload already in progress"
+    try:
+        core.unload_all_tools()
+        _props._drop_tool_submodules()
+        importlib.invalidate_caches()
+    except Exception as e:
+        _reports.report_tool_error(
+            "hot reload: quick half failed",
+            exc=e,
+            extra={"effect": "the reload was not started"},
+        )
+        return False, f"Hot reload start failed: {e}"
+
+    _reload_in_progress = True
+
+    def _deferred():
+        return _finish_hot_reload_timer()
+
+    _HOT_RELOAD_TIMER_FN = _deferred
+    bpy.app.timers.register(
+        _HOT_RELOAD_TIMER_FN, first_interval=0.0,
+    )
+    return True, "Tools reloading"
+
+
+# ==================================================
 # Dynamic preferences class builder
 # ==================================================
 def _panel_category_update_apply():
@@ -27,25 +98,26 @@ def _panel_category_update_apply():
 
     bpy update callbacks must return None or Blender raises
     "ValueError: the return value must be None". refresh_panel_category()
-    now returns its lost-panel list (C1/P1-5), so this wrapper absorbs it
-    and always returns None for the RNA property callback.
+    returns its lost-panel list, so this wrapper absorbs it and always
+    returns None for the RNA property callback.
     """
-    core.refresh_panel_category(force=True)
+    core.refresh_panel_category()
     return None
 
 
 def _selected_preset_update(self, context):
     """Normalize a stale selected_preset to the sentinel.
 
-    The presets panel draws an EnumProperty whose items are a dynamic
-    callback (_operators._preset_items). The selected value can outlive
-    its item -- a preset deleted from disk, or one carried over from an
-    older install -- and a stale EnumProperty value can fail to resolve
-    on read. The old code fixed it by writing back during draw (P0-11);
-    that write moved here, to the property's update callback, so a
-    stale assignment self-heals and draw stays read-only. The sentinel
-    is always present in the items list, so re-entering this callback
-    with the sentinel is a no-op and cannot recurse.
+    The presets panel draws an EnumProperty whose items come from a
+    dynamic callback (_operators._preset_items). The selected value can
+    outlive its item -- a preset deleted from disk, or one carried over
+    from an older install -- and a stale EnumProperty value can fail to
+    resolve on read.
+
+    The normalization lives here, in the property's update callback, so a
+    stale assignment self-heals and draw stays read-only. The sentinel is
+    always present in the items list, so re-entering this callback with
+    the sentinel is a no-op and cannot recurse.
     """
     val = self.selected_preset
     if (val
@@ -54,15 +126,20 @@ def _selected_preset_update(self, context):
         self.selected_preset = _operators.NONE_PRESET_ID
 
 
-def build_preferences_class(include_tool_props=True):
+def build_preferences_class(include_tool_props=True, enabled_ids=None):
     """Build the dynamic AddonPreferences class.
 
     Returns (prefs_cls, pg_entries). pg_entries is a list of
     (pg_cls, attr_name, tool_record) tuples matching the output of
     _props._build_tool_pg_classes(); the caller (install_preferences)
-    needs attr_name to drop a failed PG's annotation from prefs_cls
-    (P0-4). When include_tool_props is False, per-tool PG classes are
-    skipped entirely and every tool's _pref_pg_cls is reset to None.
+    needs attr_name to drop a failed PG's annotation from prefs_cls.
+    When include_tool_props is False, per-tool PG classes are skipped
+    entirely and every tool's _pref_pg_cls is reset to None.
+
+    ``enabled_ids`` is forwarded to _build_tool_pg_classes(); it names
+    the tools whose PGs are built. None lets the builder decide from
+    the live toggle collection (or the declared defaults when the
+    preference store is not registered yet).
     """
     annotations = {
         "panel_category": StringProperty(
@@ -77,33 +154,13 @@ def build_preferences_class(include_tool_props=True):
                 if _st._suppress_panel_category_refresh
                 else _panel_category_update_apply()
             ),
-        ),
-        "active_category": StringProperty(default=""),
+        ),        "active_category": StringProperty(default=""),
         "tab_page": IntProperty(default=0),
         "tool_toggles": CollectionProperty(type=_props.XNekoToolToggle),
 
-        "project_section_expanded": BoolProperty(default=False),
         "presets_section_expanded": BoolProperty(default=False),
         "tools_section_expanded": BoolProperty(default=False),
         "links_section_expanded": BoolProperty(default=False),
-
-        "save_to_project": BoolProperty(
-            name="Save Preferences to .blend",
-            description=(
-                "When saving the .blend, also store the current "
-                "preferences inside the project file"
-            ),
-            default=False,
-        ),
-        "use_project_prefs": BoolProperty(
-            name="Use Project Preferences",
-            description=(
-                "When loading a .blend that stores preferences, "
-                "apply them instead of using the current session state"
-            ),
-            default=False,
-            update=lambda self, ctx: _props._on_use_project_prefs_toggle(self, ctx),
-        ),
 
         "selected_preset": EnumProperty(
             name="Preset",
@@ -141,7 +198,7 @@ def build_preferences_class(include_tool_props=True):
     pg_entries = []
 
     if include_tool_props:
-        pg_entries = _props._build_tool_pg_classes()
+        pg_entries = _props._build_tool_pg_classes(enabled_ids=enabled_ids)
         for pg_cls, attr_name, _tool in pg_entries:
             annotations[attr_name] = PointerProperty(type=pg_cls)
     else:
@@ -162,21 +219,38 @@ def build_preferences_class(include_tool_props=True):
     return prefs_cls, pg_entries
 
 
-def install_preferences():
+def install_preferences(enabled_ids=None):
     """Build and register XNekoPreferences plus every tool PG class.
 
     Returns the registered prefs class, or None when no usable class
     could be registered.
 
-    A single PG class that fails to register no longer drags every
-    tool's preferences down (P0-4): the failed class's annotation is
-    dropped from prefs_cls, the tool's _pref_pg_cls/_pref_pg_attr are
-    reset to None, and the rest of the preferences still register.
+    Idempotent when the class is already registered: re-registering the
+    same-named class would discard the instance the user preferences
+    restored into, so a second enable (startup auto-enable plus an
+    explicit addon_utils.enable) must not rebuild. Rebuilds still
+    happen on hot reload and on a late tool enable, which call
+    uninstall_preferences() first.
+
+    A single PG class that fails to register does not drag every tool's
+    preferences down: the failed class's annotation is dropped from
+    prefs_cls, the tool's _pref_pg_cls/_pref_pg_attr are reset to None,
+    and the rest of the preferences still register.
+
+    ``enabled_ids`` is forwarded to build_preferences_class(); it is
+    the set of tools that must get a PG (hot reload passes the
+    pre-teardown enabled map plus newly default-on tools).
     """
+    if (_st.XNekoPreferences is not None
+            and getattr(_st.XNekoPreferences, "is_registered", False)
+            and enabled_ids is None):
+        return _st.XNekoPreferences
     uninstall_preferences()
     _props._invalidate_prefs_cache()
 
-    prefs_cls, pg_entries = build_preferences_class()
+    prefs_cls, pg_entries = build_preferences_class(
+        enabled_ids=enabled_ids,
+    )
 
     registered_pg = []
     for pg_cls, attr_name, tool in pg_entries:
@@ -184,7 +258,6 @@ def install_preferences():
             bpy.utils.register_class(pg_cls)
             registered_pg.append(pg_cls)
         except Exception as e:
-            print(f"[XNeko] PG class {pg_cls.__name__} failed: {e}")
             _reports.report_tool_error(
                 f"preference PG registration failed: {pg_cls.__name__}",
                 exc=e,
@@ -199,8 +272,8 @@ def install_preferences():
             )
             # Drop the annotation pointing at the unregistered class so
             # XNekoPreferences can still register with the remaining
-            # PGs (P0-4). Without this, a single PG failure poisons the
-            # prefs class registration and everything falls back to
+            # PGs. Without this, a single PG failure poisons the prefs
+            # class registration and everything falls back to
             # include_tool_props=False, hiding all tools' preferences.
             if attr_name in prefs_cls.__annotations__:
                 del prefs_cls.__annotations__[attr_name]
@@ -212,12 +285,12 @@ def install_preferences():
     try:
         bpy.utils.register_class(prefs_cls)
     except Exception as e:
-        print(f"[XNeko] XNekoPreferences registration failed: {e}")
-        print("[XNeko] retrying without per-tool preference props")
         _reports.report_critical_error(
             "XNekoPreferences registration failed",
             exc=e,
-            extra={"fallback": "include_tool_props=False"},
+            extra={
+                "fallback": "include_tool_props=False",
+            },
         )
         for pg_cls in reversed(registered_pg):
             try:
@@ -233,7 +306,13 @@ def install_preferences():
             _st.XNekoPreferences = prefs_cls2
             return prefs_cls2
         except Exception as e2:
-            print(f"[XNeko] fallback registration also failed: {e2}")
+            _reports.report_critical_error(
+                "fallback preferences registration failed",
+                exc=e2,
+                extra={
+                    "effect": "no preference panel this session",
+                },
+            )
             _st.XNekoPreferences = None
             return None
 
@@ -259,75 +338,25 @@ def uninstall_preferences():
     _props._invalidate_prefs_cache()
 
 
-def register_tool_preference_classes():
-    """Register every tool's preference_classes.
-
-    Single source of truth: called from __init__ at addon register
-    and from hot_reload_tools after a re-discovery. Keeping this in
-    one place means the register/unregister logic can no longer
-    drift between callers.
-
-    Only successfully-registered classes are recorded in
-    _st._registered_tool_pref_classes, so unregister_tool_preference_
-    classes() can safely unregister exactly what this session created
-    (P1-2). The ledger is rebuilt from scratch each call: a prior
-    unregister already cleared it, and any classes left over from an
-    earlier generation are not ours to touch.
-    """
-    _st._registered_tool_pref_classes = []
-    for tool in core._TOOL_REGISTRY.values():
-        for cls in tool.get("preference_classes", ()):
-            if not isinstance(cls, type):
-                continue
-            try:
-                bpy.utils.register_class(cls)
-                _st._registered_tool_pref_classes.append(cls)
-            except Exception as e:
-                print(
-                    f"[XNeko] preference class {cls.__name__} failed: {e}"
-                )
-                _reports.report_tool_error(
-                    f"preference class failed: {cls.__name__}",
-                    exc=e,
-                )
-
-
-def unregister_tool_preference_classes():
-    """Reverse of register_tool_preference_classes.
-
-    Iterates the registration ledger instead of the declared classes on
-    the tool records, so it can never unregister a class that failed to
-    register (or that belongs to a different generation). Clears the
-    ledger when done (P1-2).
-    """
-    for cls in reversed(_st._registered_tool_pref_classes):
-        try:
-            bpy.utils.unregister_class(cls)
-        except Exception:
-            pass
-    _st._registered_tool_pref_classes = []
-
-
 def hot_reload_tools():
     """Hot-reload every tool module and rebuild the dynamic
     XNekoPreferences class.
 
-    This is the heavy version of core.rescan_tools: it drops the
+    This is the heavy version of core.unload_all_tools: it drops the
     Python module cache for the tools/ subtree, unloads every loaded
     tool, rebuilds the dynamic XNekoPreferences class (so newly added
-    or removed preference_props take effect), and re-applies the
-    previous state.
+    or removed preference_props take effect), and re-loads whatever the
+    toggles say is enabled.
 
     Returns (success: bool, message: str).
     """
 
-    # A suppressed-apply counter that leaked past its finally block
-    # (e.g. through KeyboardInterrupt or a reload triggered from
-    # inside the block) would permanently ignore use_project_prefs or
-    # session writes, and nothing in the UI would say so. Hot reload is
-    # the one path that can repair the add-on without a restart, so it
-    # resets every suppression counter before doing anything else
-    # (P1-22).
+    # A suppression counter that leaked past its finally block (e.g.
+    # through KeyboardInterrupt or a reload triggered from inside the
+    # block) would permanently silence the panel-category refresh, and
+    # nothing in the UI would say so. Hot reload is the one path that can
+    # repair the add-on without a restart, so it resets the counters
+    # before doing anything else.
     _st.reset_suppression()
 
     addon = bpy.context.preferences.addons.get(_st.PACKAGE)
@@ -338,23 +367,11 @@ def hot_reload_tools():
     if old_prefs is None:
         return False, "Add-on preferences are not available"
 
-    # 1. Snapshot tool state (enabled flags + per-tool props).
-    try:
-        tool_snapshot = prefs_io.export_prefs(
-            old_prefs, core, name="__hot_reload__",
-        )
-    except Exception as e:
-        print(f"[XNeko] hot reload: tool snapshot failed: {e}")
-        _reports.report_critical_error(
-            "hot reload: tool snapshot failed",
-            exc=e,
-            extra={"effect": "tool states reset to defaults after reload"},
-        )
-        tool_snapshot = None
-
-    # UI state is not covered by prefs_io.export_prefs, so collect
-    # every scalar property on the preferences instance. Excluding
-    # collection and metadata fields is enough.
+    # 1. Snapshot the scalar UI state (panel category, section toggles,
+    # preset selection). Per-tool values and the enable flags are not
+    # snapshotted: they live in the preferences instance itself and come
+    # back unchanged when the class is rebuilt under the same
+    # attribute names.
     ui_snapshot = {}
     _SKIP = {
         "name", "rna_type",
@@ -373,24 +390,28 @@ def hot_reload_tools():
             except Exception:
                 pass
     except Exception as e:
-        print(f"[XNeko] hot reload: ui snapshot failed: {e}")
+        _reports.report_tool_error(
+            "hot reload: ui snapshot failed",
+            exc=e,
+            extra={"effect": "UI state resets to defaults after reload"},
+        )
 
     expanded_snapshot = {}
     try:
         for it in old_prefs.tool_toggles:
-            expanded_snapshot[it.tool_id] = bool(it.expanded)
+            expanded_snapshot[it.full_id] = bool(it.expanded)
     except Exception:
         pass
 
     # The enabled-by-tool map is captured directly from the live toggle
-    # collection, independent of the export snapshot above (P0-14). If
-    # export_prefs later fails, this same-source toggle snapshot still
-    # records what the user had enabled, so step 8c never falls back to
-    # loading every enabled-by-default tool and re-enabling disabled ones.
+    # collection, independent of the export snapshot above. If export_prefs
+    # later fails, this same-source toggle snapshot still records what the
+    # user had enabled, so step 8c never falls back to loading every
+    # enabled-by-default tool and re-enabling disabled ones.
     enabled_map = {}
     try:
         for it in old_prefs.tool_toggles:
-            enabled_map[it.tool_id] = bool(it.enabled)
+            enabled_map[it.full_id] = bool(it.enabled)
     except Exception:
         enabled_map = {}
 
@@ -398,22 +419,24 @@ def hot_reload_tools():
     try:
         core.unload_all_tools()
     except Exception as e:
-        print(f"[XNeko] hot reload: unload_all_tools failed: {e}")
+        _reports.report_tool_error(
+            "hot reload: unload_all_tools failed",
+            exc=e,
+            extra={"effect": "some tools may still be loaded"},
+        )
 
     # 3. Drop the module cache and invalidate import caches.
     try:
         _props._drop_tool_submodules()
         importlib.invalidate_caches()
     except Exception as e:
-        print(f"[XNeko] hot reload: module cache drop failed: {e}")
+        _reports.report_tool_error(
+            "hot reload: module cache drop failed",
+            exc=e,
+            extra={"effect": "edited tool files may not be picked up"},
+        )
 
-    # 4. Unregister the old tool-owned preference classes.
-    try:
-        unregister_tool_preference_classes()
-    except Exception as e:
-        print(f"[XNeko] hot reload: pref class teardown failed: {e}")
-
-    # 5. Re-discover every tool.
+    # 4. Re-discover every tool.
     #
     # A failure here leaves the registry in whatever state discovery
     # reached (possibly empty). Do not abort: continue to rebuild
@@ -423,7 +446,6 @@ def hot_reload_tools():
     try:
         core._initialize_tools()
     except Exception as e:
-        print(f"[XNeko] hot reload: discovery failed: {e}")
         _reports.report_critical_error(
             "hot reload: discovery failed",
             exc=e,
@@ -437,23 +459,27 @@ def hot_reload_tools():
 
     # 5b. An empty registry means discovery found nothing at all. The
     # steps above (2/3/4) have already unloaded tools and dropped their
-    # modules, so the previous preference class would otherwise stay
-    # registered pointing at unregistered tool PGs -- a torn state that
-    # the old "previous tool set stays registered" message claimed to
-    # preserve but did not (P0-10). Restore a consistent, usable state:
-    # rebuild the preferences from the (empty) registry and re-init the
-    # toggles so the preference panel still works and the user can fix
-    # the tree and hot-reload again instead of restarting Blender.
+    # modules, so leaving the current preference class registered would
+    # point it at tool PGs that are no longer registered. Restore a
+    # consistent, usable state instead: rebuild the preferences from the
+    # (empty) registry and re-init the toggles, so the preference panel
+    # still works and the user can fix the tree and hot-reload again
+    # instead of restarting Blender.
     if not core._TOOL_REGISTRY:
         try:
-            register_tool_preference_classes()  # no-op: registry is empty
             install_preferences()               # rebuild a clean prefs class
             _props.init_tool_toggles()          # empty toggle list
             core.register_group_panels()
             core.attach_panels_to_groups()
-            core.refresh_panel_category(force=True)
+            core.refresh_panel_category()
         except Exception as e:
-            print(f"[XNeko] hot reload: restore after empty registry failed: {e}")
+            _reports.report_tool_error(
+                "hot reload: restore after empty registry failed",
+                exc=e,
+                extra={
+                    "effect": "the preference panel may not be rebuilt",
+                },
+            )
         _reports.report_critical_error(
             "hot reload: no tools discovered",
             extra={
@@ -472,16 +498,21 @@ def hot_reload_tools():
             "usable from its preference panel"
         )
 
-    # 6. Register the new tool-owned preference classes.
-    register_tool_preference_classes()
-
-    # 7. Rebuild the dynamic XNekoPreferences class and tool PG classes.
+    # 5. Rebuild the dynamic XNekoPreferences class and tool PG classes.
     #
     # install_preferences() unregisters the current class before it
     # builds the next one, so a None here means the add-on now has no
     # preference panel at all -- including the button that runs this
     # operator. Say what to do instead of returning a dead end.
-    new_cls = install_preferences()
+    #
+    # PGs are built only for the tools that will be enabled after this
+    # reload: the pre-teardown enabled_map plus any tool that did not
+    # exist before (its row falls back to the declared default).
+    enabled_ids = {fid for fid, on in enabled_map.items() if on}
+    for fid, tool in core._TOOL_REGISTRY.items():
+        if fid not in enabled_ids and tool.get("enabled_by_default", True):
+            enabled_ids.add(fid)
+    new_cls = install_preferences(enabled_ids=enabled_ids)
     if new_cls is None:
         _reports.report_critical_error(
             "hot reload: preference class rebuild failed",
@@ -512,35 +543,12 @@ def hot_reload_tools():
 
         # 8a. Restore UI state onto the fresh instance.
         #
-        # use_project_prefs carries an update callback that would
-        # re-import the .blend's stored prefs here. That apply is
-        # wrong during hot reload: the very next steps re-init the
-        # toggles and overlay tool_snapshot, so the project prefs
-        # would be applied and then immediately overwritten. Suppress
-        # the callback so only the checkbox state is restored; the
-        # actual apply waits for the next .blend load.
-        #
-        # The counter is already declared global at the top of this
-        # function, next to its reset. Repeating the declaration here
-        # is not just redundant: it sits below an assignment to the
-        # same name, which Python rejects at compile time with
-        # "name is assigned to before global declaration".
-        # Save-and-restore instead of +1/-1. An interrupt between the two
-        # counter operations left the counter stuck above zero, and the
-        # guard in _on_use_project_prefs_toggle then swallowed every
-        # later apply for the rest of the session -- silently, with Hot
-        # Reload as the only way out. Restoring the previous value makes
-        # the pair idempotent: a second finally cannot double-decrement,
-        # and an interrupted restore still reads as "not suppressed" for
-        # the next caller, because the value it restores is whatever was
-        # there before this block, not "zero minus one".
-        #
-        # panel_category is suppressed the same way (P2-10): restoring it
-        # here would fire its update callback and rebuild panels before
-        # the tools exist; the single force refresh in 8c handles it.
-        _prev_suppress = _st._suppress_project_prefs_apply
+        # panel_category is suppressed: restoring it here would fire its
+        # update callback and rebuild panels before the tools exist; the
+        # single force refresh in 8c handles it. Save-and-restore instead
+        # of +1/-1 keeps the pair idempotent: an interrupted restore still
+        # reads as "not suppressed" for the next caller.
         _prev_suppress_cat = _st._suppress_panel_category_refresh
-        _st._suppress_project_prefs_apply = 1
         _st._suppress_panel_category_refresh = 1
         try:
             for attr, value in ui_snapshot.items():
@@ -549,67 +557,101 @@ def hot_reload_tools():
                 except Exception:
                     pass
         finally:
-            _st._suppress_project_prefs_apply = _prev_suppress
             _st._suppress_panel_category_refresh = _prev_suppress_cat
 
         # 8b. Mount the group panels. No force refresh here: the panels
         # are not all on screen yet, and rebuilding them now just to
-        # rebuild them again after the tools load is the ≥3x churn P2-10
-        # removes. The single force pass happens once in 8c, after every
-        # tool panel exists.
+        # rebuild them again after the tools load is the multiple-pass
+        # churn the single force refresh in 8c removes.
         try:
             core.register_group_panels()
             core.attach_panels_to_groups()
         except Exception as e:
-            print(f"[XNeko] hot reload: panel rebuild failed: {e}")
+            _reports.report_tool_error(
+                "hot reload: panel rebuild failed",
+                exc=e,
+                extra={"effect": "some group/tool panels may be missing"},
+            )
 
-        # 8c. Re-init toggles, then restore per-tool state.
+        # 8c. Re-init toggles, restore the pre-teardown row state, then
+        # load whatever is checked.
+        #
+        # init_tool_toggles() keeps the value of a row that already
+        # exists and seeds only new rows, so the flags captured before
+        # the teardown are written back as a safety net for the row
+        # collection itself. These writes are suppressed so they do not
+        # drive a load/unload per row; one pass below does all the
+        # loading.
         _props.init_tool_toggles()
 
-        for it in new_prefs.tool_toggles:
-            if it.tool_id in expanded_snapshot:
-                try:
-                    it.expanded = expanded_snapshot[it.tool_id]
-                except Exception:
-                    pass
+        core.push_toggle_suppress()
+        try:
+            for it in new_prefs.tool_toggles:
+                if it.full_id in expanded_snapshot:
+                    try:
+                        it.expanded = expanded_snapshot[it.full_id]
+                    except Exception:
+                        pass
+                want = enabled_map.get(it.full_id)
+                if want is not None and it.enabled != want:
+                    try:
+                        it.enabled = want
+                    except Exception:
+                        pass
+        finally:
+            core.pop_toggle_suppress()
 
-        # Load exactly the tools that were enabled before the reload,
-        # decided directly from the pre-teardown toggle snapshot -- never
-        # by loading every enabled-by-default tool and letting the import
-        # revert the disabled ones (P2-13). If no enabled map was captured
-        # (fresh reload with no prior toggles) and there is no export
-        # snapshot to reconcile against, fall back to the defaults so a
-        # first reload still populates something (P0-14).
-        _loaded_any = False
-        for _full_id, _want in enabled_map.items():
-            if _want:
-                try:
-                    core.set_tool_enabled(_full_id, True)
-                    _loaded_any = True
-                except Exception as e:
-                    print(
-                        f"[XNeko] hot reload: re-enable {_full_id} "
-                        f"failed: {e}"
-                    )
-        if tool_snapshot is None and not _loaded_any and not enabled_map:
+        # Loading by "what is checked now" is the only pass that also
+        # covers a tool that did not exist before this reload: it has no
+        # entry in the pre-teardown map, and its row was just seeded from
+        # the tool default, so nothing else would ever load it -- it would
+        # show as enabled with no panel and no way to notice.
+        try:
+            failed_loads = _props.load_enabled_tools()
+        except Exception as e:
+            failed_loads = []
+            _reports.report_tool_error(
+                "hot reload: tool load pass failed",
+                exc=e,
+                extra={"effect": "tools were not loaded by this reload"},
+            )
+        if failed_loads:
+            # Same feedback as the startup load pass: every failed id
+            # becomes a load_failed registration issue (drawn as the red
+            # box in the preferences panel via step 8d) plus one critical
+            # report, so a tool that shows enabled but registered nothing
+            # is never silent after a reload either.
+            for full_id in failed_loads:
+                core._state.registration_issues.append({
+                    "type": "load_failed",
+                    "tool_id": full_id,
+                    "error": "enabled but did not load after hot reload",
+                })
+                core._set_issue_severity(core._state.registration_issues[-1])
+            _reports.report_critical_error(
+                "hot reload: enabled tools failed to load",
+                extra={
+                    "tools": ", ".join(failed_loads),
+                    "effect": (
+                        "their toggles were rolled back to off; see "
+                        "registration_issues in the preferences panel"
+                    ),
+                },
+            )
+        if not len(new_prefs.tool_toggles):
             core.load_default_tools()
 
-        # Restore per-tool preference values from the export snapshot.
-        # Load state was already set above, so import_prefs only applies
-        # the preference values; it does not re-drive tool enable/disable.
-        if tool_snapshot is not None:
-            try:
-                prefs_io.import_prefs(new_prefs, core, tool_snapshot)
-            except Exception as e:
-                print(f"[XNeko] hot reload: state restore failed: {e}")
-
-        # The single force refresh for this reload (P2-10). It runs last,
-        # after every tool panel exists, so panels that declare their own
+        # The single force refresh for this reload. It runs last, after
+        # every tool panel exists, so panels that declare their own
         # bl_category are on screen and land on the right tab in one pass.
         try:
-            core.refresh_panel_category(force=True)
+            core.refresh_panel_category()
         except Exception as e:
-            print(f"[XNeko] hot reload: category re-apply failed: {e}")
+            _reports.report_tool_error(
+                "hot reload: category re-apply failed",
+                exc=e,
+                extra={"effect": "some panels may keep their old tab"},
+            )
 
         # 8d. Refresh the issue blob on the new instance.
         try:
@@ -619,8 +661,13 @@ def hot_reload_tools():
             new_prefs.plugin_version = core.get_plugin_version()
         except Exception:
             pass
+
     except Exception as e:
-        print(f"[XNeko] hot reload: post-rebuild step failed: {e}")
+        _reports.report_tool_error(
+            "hot reload: post-rebuild step failed",
+            exc=e,
+            extra={"effect": "the reload may be incomplete"},
+        )
         return False, f"Post-rebuild failed: {e}"
 
     _reports.reset_dedup()
