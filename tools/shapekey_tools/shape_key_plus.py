@@ -11,6 +11,9 @@ Patches the built-in Object Data > Shape Keys panel to:
     or more selected keys it removes all of them; otherwise it behaves
     exactly like the built-in remove button.
 
+  * Add a Swap with Basis button below New Shape From Mix, exchanging
+    the active shape key with Basis (coordinates and names).
+
   * Append a reorder-mode hint box below the panel with native key-cap
     icons while reorder mode is active.
 
@@ -32,7 +35,7 @@ tool_default_enabled = False
 # except the name filter, whose search bar only exists from 4.5
 # onward. The filter degrades silently on 4.0 ~ 4.4; every other
 # feature remains fully functional.
-blender_version_min = (4, 0, 0)
+blender_version_min = (4, 2, 0)
 
 
 # =====================================================================
@@ -109,7 +112,7 @@ _cached_prefs = None
 # Nudge these two numbers to taste; a plugin reload is enough to see
 # the effect. The button column next to the list is roughly 8 rows
 # tall when collapsed and 15 when expanded.
-_LIST_ROWS_BASE = 8
+_LIST_ROWS_BASE = 9
 _RENAME_EXTRA_ROWS = 9
 
 
@@ -145,46 +148,14 @@ def draw_preferences(layout, context, prefs):
         prefs.prop(cell, name)
 
 
-_resolved_get_tool_prefs = None
-
-
-def _resolve_get_tool_prefs():
-    """Locate get_tool_prefs in the surrounding addon.
-
-    The relative depth of `preferences.py` depends on how the tools
-    tree sits inside the addon package, so both common depths are
-    tried in turn. The first one that imports wins and is cached for
-    subsequent calls.
-    """
-    global _resolved_get_tool_prefs
-    if _resolved_get_tool_prefs is not None:
-        return _resolved_get_tool_prefs
-
-    get_tool_prefs = None
-    try:
-        from ...preferences import get_tool_prefs
-    except ImportError:
-        try:
-            from ....preferences import get_tool_prefs
-        except ImportError:
-            return None
-        except Exception:
-            return None
-    except Exception:
-        return None
-
-    _resolved_get_tool_prefs = get_tool_prefs
-    return get_tool_prefs
-
-
 def _get_prefs():
     if _cached_prefs is not None:
         return _cached_prefs
 
-    get_tool_prefs = _resolve_get_tool_prefs()
-    if get_tool_prefs is None:
+    try:
+        from ...xneko_api import get_tool_prefs
+    except Exception:
         return None
-
     try:
         return get_tool_prefs("shape_key_plus")
     except Exception:
@@ -944,11 +915,27 @@ def _draw_shape_keys_panel_custom(self, context):
 
     col.separator()
 
-    # New shape key from the current mix, placed below the active key.
-    new_row = col.row()
+    # New Shape From Mix and Swap with Basis are one aligned pair, tight
+    # like the native Add/Remove and Move Up/Down pairs. The aligned
+    # column removes the gap between the two rows; each row still gets
+    # its own enabled state.
+    mix_group = col.column(align=True)
+    new_row = mix_group.row()
     new_row.enabled = structure_enabled
     new_row.operator("xneko.shape_key_new_from_mix",
                      icon='NLA_PUSHDOWN', text="")
+
+    # Swap the active key with Basis. Disabled on Basis and when there
+    # is no non-basis key to swap with.
+    swap_row = mix_group.row()
+    swap_row.enabled = (
+        structure_enabled
+        and kb is not None
+        and ob.active_shape_key_index > 0
+        and len(key.key_blocks) > 1
+    )
+    swap_row.operator("xneko.shape_key_swap_basis",
+                      icon='ARROW_LEFTRIGHT', text="")
 
     col.separator()
 
@@ -1672,6 +1659,134 @@ class XNEKO_OT_shape_key_new_from_mix(bpy.types.Operator):
 
 
 # =====================================================================
+# Swap the active shape key with Basis
+# =====================================================================
+
+def _swap_active_with_basis(obj):
+    """Exchange the active shape key with Basis.
+
+    Swaps the vertex coordinates and names between key_blocks[0] and
+    the active non-basis key, resets every key value to 0, and copies
+    the new basis into mesh.vertices (Blender uses the mesh vertices,
+    not key_blocks[0].data, as the template when a new key is added).
+
+    Returns True on success.
+    """
+    if obj is None or obj.type != 'MESH':
+        return False
+    mesh = obj.data
+    if mesh is None or mesh.shape_keys is None:
+        return False
+    sk = mesh.shape_keys
+    idx = obj.active_shape_key_index
+    if idx <= 0 or idx >= len(sk.key_blocks) or len(sk.key_blocks) < 2:
+        return False
+
+    basis = sk.key_blocks[0]
+    active = sk.key_blocks[idx]
+    if len(basis.data) != len(active.data):
+        return False
+
+    count = len(basis.data) * 3
+    basis_co = [0.0] * count
+    active_co = [0.0] * count
+    basis.data.foreach_get("co", basis_co)
+    active.data.foreach_get("co", active_co)
+    basis.data.foreach_set("co", active_co)
+    active.data.foreach_set("co", basis_co)
+
+    # Two-pass name swap: writing the active name while the active key
+    # still owns it makes Blender append ".001". Drivers follow the
+    # renamed key automatically, so they need no bookkeeping here.
+    basis_name = basis.name
+    active_name = active.name
+    existing = {kb.name for kb in sk.key_blocks}
+    tmp_name = "__xneko_swap_tmp__"
+    suffix = 0
+    while tmp_name in existing:
+        suffix += 1
+        tmp_name = f"__xneko_swap_tmp_{suffix}__"
+    basis.name = tmp_name
+    active.name = basis_name
+    basis.name = active_name
+
+    for kb in sk.key_blocks:
+        kb.value = 0.0
+
+    # Keep mesh.vertices in sync with the new basis, so newly created
+    # shape keys start from the swapped-in basis shape.
+    if len(mesh.vertices) == len(basis.data):
+        mesh.vertices.foreach_set("co", active_co)
+        mesh.update()
+
+    mesh.update_tag()
+    return True
+
+
+class XNEKO_OT_shape_key_swap_basis(bpy.types.Operator):
+    bl_idname = "xneko.shape_key_swap_basis"
+    bl_label = "Swap Shape Key with Basis"
+    bl_description = (
+        "Exchange the active shape key with Basis. Vertex positions "
+        "and names are swapped, and all shape key values reset to 0"
+    )
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        obj = context.object
+        if obj is None or obj.type != 'MESH' or obj.data is None:
+            return False
+        sk = obj.data.shape_keys
+        return (sk is not None
+                and 0 < obj.active_shape_key_index < len(sk.key_blocks))
+
+    def execute(self, context):
+        obj = context.object
+        if obj is None or obj.type != 'MESH' or obj.data is None:
+            self.report({'ERROR'}, "Select a mesh object")
+            return {'CANCELLED'}
+        sk = obj.data.shape_keys
+        if sk is None or len(sk.key_blocks) < 2:
+            self.report({'ERROR'}, "This mesh has no non-basis shape keys")
+            return {'CANCELLED'}
+        idx = obj.active_shape_key_index
+        if idx <= 0 or idx >= len(sk.key_blocks):
+            self.report({'ERROR'}, "Select a non-basis shape key")
+            return {'CANCELLED'}
+        if _in_edit_mode(obj):
+            self.report({'INFO'},
+                        "Swapping shape keys requires Object Mode")
+            return {'CANCELLED'}
+        if ((obj.data.library is not None
+             and obj.data.override_library is None)
+                or (sk.library is not None
+                    and sk.override_library is None)):
+            self.report({'ERROR'}, "Linked shape keys are read-only")
+            return {'CANCELLED'}
+
+        active_name = sk.key_blocks[idx].name
+        basis_name = sk.key_blocks[0].name
+        try:
+            ok = _swap_active_with_basis(obj)
+        except Exception as exc:
+            self.report({'ERROR'}, f"Swap failed: {exc}")
+            return {'CANCELLED'}
+        if not ok:
+            self.report({'ERROR'}, "Swap failed")
+            return {'CANCELLED'}
+
+        # The active row is still the same row, but its name changed
+        # (it now holds the old basis data). Keep our selection state on
+        # that row so the next click does not act on the wrong key.
+        _last_active[obj.name] = idx
+        _select_only(obj, idx)
+        _set_anchor(obj, idx)
+        self.report({'INFO'}, f"Swapped '{active_name}' with '{basis_name}'")
+        return {'FINISHED'}
+
+
+# =====================================================================
 # Per-row value toggle
 # =====================================================================
 
@@ -2246,6 +2361,7 @@ classes = (
     XNEKO_OT_shape_key_remove_locked,
     XNEKO_OT_shape_key_add_clean,
     XNEKO_OT_shape_key_new_from_mix,
+    XNEKO_OT_shape_key_swap_basis,
     XNEKO_OT_shape_key_value_toggle,
     XNEKO_OT_shape_key_toggle_rename_tools,
     XNEKO_OT_shape_key_lock_all,
@@ -2260,13 +2376,13 @@ classes = (
 )
 
 
-def on_load():
+def on_load(ctx):
     _install_scene_properties()
     _install_draw_item_patch()
     _install_panel_patch()
 
 
-def on_unload():
+def on_unload(ctx):
     global _batch_operation, _maintenance_scheduled
     global _last_filter_text, _filter_hint_until
     _remove_draw_item_patch()
