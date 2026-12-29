@@ -22,14 +22,15 @@ __xneko_framework__ = True
 MIN_BLENDER = (4, 2, 0)
 
 # Officially supported release lines, expressed as (major, minor).
-# Compared by major.minor ONLY, so every patch of 4.2 / 4.5 / 5.2 is
-# official -- 4.2.23, 4.5.17 and 5.2.5 are all "official", not "minor".
-# A full-triple comparison would misclassify every real install, since
-# no installed version is ever x.y.0.
+# Compared by major.minor ONLY, so every patch of 4.2 / 4.5 / 5.2 / 5.3
+# is official -- 4.2.23, 4.5.17, 5.2.5 and 5.3.1 are all "official", not
+# "minor". A full-triple comparison would misclassify every real install,
+# since no installed version is ever x.y.0.
 OFFICIAL_MINORS = (
     (4, 2),
     (4, 5),
     (5, 2),
+    (5, 3),
 )
 
 # Same set as 3-tuples, for callers that print a version string.
@@ -40,7 +41,7 @@ _OFFICIAL_MINOR_SET = frozenset(OFFICIAL_MINORS)
 # Highest official line. A running version with a HIGHER minor than this
 # is "future": allowed to load, flagged untested. A version below it that
 # is not itself official (4.3, 4.4, 5.0, 5.1) is "minor"/secondary.
-TESTED_MAX = (5, 2, 0)
+TESTED_MAX = (5, 3, 0)
 
 # Versions known to be broken beyond the floor (none today). When set,
 # a running version at or above this is refused regardless of the
@@ -191,10 +192,10 @@ def support_level(blender_version):
     """Classify a version into official / minor / future / unsupported.
 
     The official set is matched on (major, minor): 4.2.23 is 4.2.x and
-    therefore official, exactly like 4.5.17 and 5.2.5. "minor" is any
-    line between the floor and the highest official line that is not
+    therefore official, exactly like 4.5.17, 5.2.5 and 5.3.1. "minor" is
+    any line between the floor and the highest official line that is not
     itself official (4.3, 4.4, 5.0, 5.1). Anything above the highest
-    official line (5.3 and later) is "future".
+    official line (5.4 and later) is "future".
     """
     version = tuple(int(x) for x in blender_version[:3])
     minor = version[:2]

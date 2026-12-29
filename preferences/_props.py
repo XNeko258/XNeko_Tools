@@ -484,6 +484,24 @@ def _on_load_post(dummy):
         if not _st._prefs_initialized:
             return
 
+        # A .blend load is a cheap repair point for the stored rows: the
+        # user preferences can hold rows written by an older install (a
+        # tool that no longer exists, a duplicate row, an empty id), and
+        # those rows are what produced a phantom root tab and shifted
+        # labels. The sync below is in place and idempotent, so a clean
+        # store costs one pass over the rows and changes nothing, while a
+        # stale one heals before the load pass reads the flags.
+        try:
+            init_tool_toggles()
+        except Exception as exc:
+            _reports.report_tool_error(
+                "toggle row sync failed",
+                exc=exc,
+                extra={
+                    "effect": "stale rows may stay in the tools panel",
+                },
+            )
+
         # import_prefs only drives a load when the toggle differs from
         # the snapshot value, so the "toggle on but module not loaded"
         # case needs this explicit pass. Incompatible tools stay closed:
@@ -632,13 +650,10 @@ def _drop_tool_submodules():
 def init_tool_toggles():
     """Synchronize the toggle list with the registry, in place.
 
-    Sync in place rather than clearing and rebuilding: every clear()+ add()
+    Sync in place rather than clearing and rebuilding: every clear() + add()
     pair fires a collection notification and repopulates each row's RNA,
     which storms the UI when the list is rebuilt on register or hot
-    reload. Instead, add rows for tools that are missing, drop rows for
-    tools that left the registry, and only write values that actually
-    changed. Existing collection pointers stay alive and unrelated rows
-    are left alone.
+    reload. The work itself lives in _reconcile_toggle_rows().
 
     The rows restored from the user preferences already hold the state
     the user last chose, so an existing row keeps its value and only a
@@ -651,53 +666,98 @@ def init_tool_toggles():
         return
     core.push_toggle_suppress()
     try:
-        existing = {it.full_id: it for it in p.tool_toggles}
-
-        # Drop rows whose tool left the registry.
-        for tool_id in [tid for tid in existing if tid not in core._TOOL_REGISTRY]:
-            idx = next(
-                (i for i, it in enumerate(p.tool_toggles)
-                 if it.full_id == tool_id),
-                None,
-            )
-            if idx is not None:
-                p.tool_toggles.remove(idx)
-                del existing[tool_id]
-
-        # Add missing rows and update changed values.
-        for tool_id, tool in core._TOOL_REGISTRY.items():
-            item = existing.get(tool_id)
-            # Whether this row is created now, before it exists. After
-            # the add() there is no way to tell a fresh row from a
-            # restored one: a fresh XNekoToolToggle carries the RNA
-            # default (enabled=True), so reading item.enabled for a new
-            # row would report "on" for every default-off tool.
-            is_new_row = item is None
-            if is_new_row:
-                item = p.tool_toggles.add()
-                item.full_id = tool_id
-                existing[tool_id] = item
-            if item.display_name != tool["display_name"]:
-                item.display_name = tool["display_name"]
-
-            #  - incompatible: never on (the row is disabled in the UI),
-            #    whatever the stored value says.
-            #  - existing row: the value restored from the user
-            #    preferences is the user's last decision and wins.
-            #  - new row: seed from the tool's declared default, unless
-            #    (the side-file that used to override this is gone)
-            if not tool.get("compatible", True):
-                want_enabled = False
-            elif not is_new_row:
-                continue
-            else:
-                want_enabled = tool.get("enabled_by_default", True)
-            if item.enabled != want_enabled:
-                item.enabled = want_enabled
+        _reconcile_toggle_rows(p)
     finally:
         core.pop_toggle_suppress()
     _st._prefs_initialized = True
     _st._invalidate_groups_cache()
+
+
+def _toggle_row_ids(toggles):
+    """Snapshot the row ids as plain strings.
+
+    Reading into plain values first is what makes the reconciler safe: a
+    CollectionProperty item wrapper addresses one slot of the collection's
+    underlying array, and remove() shifts that array. A wrapper kept
+    across a removal therefore starts reading -- and writing -- a
+    *different* row, which is how a stale store turned into shifted tool
+    labels, duplicate rows left behind and a phantom root group.
+    """
+    return [item.full_id for item in toggles]
+
+
+def _reconcile_toggle_rows(prefs_obj):
+    """Bring the toggle collection in line with the registry, in place.
+
+    Every mutation goes through an index into the live collection; no
+    item reference survives a removal. The order of operations matters:
+
+      1. read the rows out as plain data;
+      2. plan removals: a row whose full_id names no tool (a tool deleted
+         from the tree, or an empty id left by an older store) and every
+         duplicate of an id that appears more than once;
+      3. remove them from the highest index down, so the indices planned
+         in step 2 stay valid;
+      4. rewrite display_name for the rows that survived -- the stored
+         name can be stale, and a label must never follow a store whose
+         row order changed;
+      5. append a row for every registry tool that has none.
+
+    Values the user chose survive: an existing row keeps its enabled /
+    expanded flags, and only a new row is seeded from the tool's declared
+    default (off for an incompatible tool).
+
+    Returns (added, removed) row counts.
+    """
+    registry = core._TOOL_REGISTRY
+    row_ids = _toggle_row_ids(prefs_obj.tool_toggles)
+
+    # A row is kept only when its id names a live tool and it is the
+    # first row for that id. Everything else is removed: an unknown id
+    # has no group, no panel and no load target, so keeping it would
+    # render a row that cannot work.
+    kept = set()
+    remove_idx = []
+    for idx, full_id in enumerate(row_ids):
+        if not full_id or full_id not in registry or full_id in kept:
+            remove_idx.append(idx)
+            continue
+        kept.add(full_id)
+
+    for idx in reversed(remove_idx):
+        prefs_obj.tool_toggles.remove(idx)
+
+    # Re-fetch each row by index instead of reusing any wrapper from the
+    # loop above: the array moved under the removals.
+    for idx in range(len(prefs_obj.tool_toggles)):
+        item = prefs_obj.tool_toggles[idx]
+        tool = registry.get(item.full_id)
+        if tool is None:
+            # Cannot happen after the removals; guarded so a future
+            # mutation added above cannot write through a stale row.
+            continue
+        want_name = tool["display_name"]
+        if item.display_name != want_name:
+            item.display_name = want_name
+        # An incompatible tool is never on: the row is disabled in the
+        # UI, and a stored "on" would claim a tool is running that the
+        # load path refuses.
+        if not tool.get("compatible", True) and item.enabled:
+            item.enabled = False
+
+    added = 0
+    for full_id, tool in registry.items():
+        if full_id in kept:
+            continue
+        item = prefs_obj.tool_toggles.add()
+        item.full_id = full_id
+        item.display_name = tool["display_name"]
+        item.enabled = (
+            bool(tool.get("enabled_by_default", True))
+            if tool.get("compatible", True) else False
+        )
+        added += 1
+    return added, len(remove_idx)
 
 
 def load_enabled_tools():

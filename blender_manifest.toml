@@ -24,4 +24,3 @@ paths_exclude_pattern = [
     "logs/",
 ]
 
-

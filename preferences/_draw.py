@@ -63,6 +63,11 @@ def _needs_hint(tool):
 # Cached group layout for _draw_preferences. Rebuilt only when the toggle
 # set changes, so panel redraws in a session with 500 tools do not rebuild
 # it (or re-measure tab widths) every frame.
+# Group id used for a tool module that sits directly in tools/ (no group
+# folder). Kept as a constant so the tab label and the lookups agree.
+_ROOT_GROUP_ID = "(root)"
+
+
 class _GroupsLayout:
     """Derived layout for the tools tab area, computed once per toggle-set
     change and cached in _st._groups_cache.
@@ -99,8 +104,15 @@ def _get_groups(prefs_obj):
     groups = {}
     for item in prefs_obj.tool_toggles:
         tool = core._TOOL_REGISTRY.get(item.full_id)
-        gid = tool["group_id"] if tool else ""
-        groups.setdefault(gid or "(root)", []).append(item)
+        if tool is None:
+            # A row that names no registered tool (a leftover from an
+            # older install, or an id the registry lost) belongs to no
+            # group. Bucketing it under the root group would add a
+            # phantom "(Root)" tab holding a row that cannot be toggled,
+            # so the row is skipped; the next sync drops it.
+            continue
+        gid = tool["group_id"]
+        groups.setdefault(gid or _ROOT_GROUP_ID, []).append(item)
 
     # Compute display text / prefix / tab width for every group in the
     # same pass, so the per-frame draw loop only reads them back.
@@ -131,6 +143,22 @@ def _get_display_text(gid):
     text = gid.replace(".", " / ").replace("_", " ").title()
     _st._display_text_cache[gid] = text
     return text
+
+
+def _row_label(item, tool):
+    """Label for one tool row.
+
+    The registry is the authority: a row's stored display_name is a cache
+    written at sync time, so a row restored from an older preferences
+    store can still carry a stale (or another tool's) name for one
+    redraw. The stored value is only the fallback for a row whose tool is
+    not in the registry at all.
+    """
+    if tool is not None:
+        name = tool.get("display_name")
+        if name:
+            return name
+    return item.display_name
 
 
 def _group_tab_prefix(gid):
@@ -433,7 +461,7 @@ def _draw_preferences(self, context):
                     row = main_box.row(align=True)
                     row.enabled = False
                     row.label(text="", icon='BLANK1')
-                    row.prop(item, "enabled", text=item.display_name)
+                    row.prop(item, "enabled", text=_row_label(item, tool))
                     row.label(text=_needs_hint(tool))
                     warn = main_box.row()
                     warn.alert = True
@@ -461,7 +489,7 @@ def _draw_preferences(self, context):
                     row.prop(item, "expanded", text="", icon=arrow, emboss=False)
                 else:
                     row.label(text="", icon='BLANK1')
-                row.prop(item, "enabled", text=item.display_name)
+                row.prop(item, "enabled", text=_row_label(item, tool))
 
                 # Status hint under the tool row. Untested (running above
                 # the tested max) gets a yellow "tested up to X" warning;
